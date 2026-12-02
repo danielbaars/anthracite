@@ -28,6 +28,12 @@ type TSubmittedPR = {
   response: TSubmittedPRResponse;
 };
 
+type SubmitPrGuards = {
+  assertInputs: () => void;
+  assertBeforeWrite: () => void;
+  verifyPublishedSource: boolean;
+};
+
 // Keep PR, local cache and role effects in order, with their partial-failure reports.
 // eslint-disable-next-line max-lines-per-function
 export async function submitPullRequest(
@@ -53,8 +59,11 @@ export async function submitPullRequest(
     submissionInfo,
     repo: githubRepoSlug(context),
     context,
-    assertInputs,
-    assertBeforeWrite,
+    guards: {
+      assertInputs,
+      assertBeforeWrite,
+      verifyPublishedSource: assertPublished !== undefined,
+    },
   });
 
   if (pr.response.status === 'error') {
@@ -166,14 +175,12 @@ async function requestServerToSubmitPR({
   submissionInfo,
   repo,
   context,
-  assertInputs,
-  assertBeforeWrite,
+  guards,
 }: {
   context: TContext;
   submissionInfo: TPRSubmissionInfo;
   repo: string;
-  assertInputs: () => void;
-  assertBeforeWrite: () => void;
+  guards: SubmitPrGuards;
 }): Promise<TSubmittedPR> {
   const request = submissionInfo[0];
 
@@ -182,8 +189,7 @@ async function requestServerToSubmitPR({
       request,
       repo,
       context,
-      assertInputs,
-      assertBeforeWrite,
+      guards,
     });
 
     return {
@@ -206,15 +212,14 @@ async function submitPrToGithub({
   request,
   repo,
   context,
-  assertInputs,
-  assertBeforeWrite,
+  guards,
 }: {
   request: TSubmittedPRRequest;
   repo: string;
   context: TContext;
-  assertInputs: () => void;
-  assertBeforeWrite: () => void;
+  guards: SubmitPrGuards;
 }): Promise<TSubmittedPRResponse> {
+  const { assertInputs, assertBeforeWrite, verifyPublishedSource } = guards;
   let prInfo = await getGithubPr(request.head, context, 'open');
   assertInputs();
   if (request.action === 'create') {
@@ -222,6 +227,8 @@ async function submitPrToGithub({
       throw new Error(
         `PR target changed for ${request.head}; inspect and rerun submit before updating the newly discovered PR.`
       );
+    if (verifyPublishedSource)
+      await assertPublishedPrSource(request.head, context);
     assertBeforeWrite();
     assertBranchEditable(request.head);
     const result = execFileSync('gh', [
@@ -260,13 +267,11 @@ async function submitPrToGithub({
       `Open PR target changed for ${request.head}; no PR changes were attempted. Inspect and rerun submit.`
     );
   prInfo = await confirmSubmittedHead(
-    { request, initial: prInfo, assertInputs },
+    { request, initial: prInfo, assertInputs, verifyPublishedSource },
     context
   );
-  const prBaseChanged = prInfo.baseRefName !== request.base;
-
   const editArgs = [
-    ...(prBaseChanged ? ['--base', request.base] : []),
+    ...(prInfo.baseRefName !== request.base ? ['--base', request.base] : []),
     ...(request.body !== undefined && request.body !== prInfo.body
       ? ['--body', request.body]
       : []),
@@ -323,18 +328,35 @@ async function submitPrToGithub({
   };
 }
 
+async function assertPublishedPrSource(
+  branch: string,
+  context: TContext
+): Promise<void> {
+  // The named PR head can differ from a configured Git push destination.
+  await context.engine.populateRemoteShas();
+  if (!context.engine.branchMatchesRemote(branch))
+    throw new ExitFailedError(
+      `Remote PR source ${branch} does not confirm the planned commit; inspect and rerun submit before creating the PR.`
+    );
+}
+
 async function confirmSubmittedHead(
   {
     request,
     initial,
     assertInputs,
+    verifyPublishedSource,
   }: {
     request: Extract<TSubmittedPRRequest, { action: 'update' }>;
     initial: GithubPr;
     assertInputs: () => void;
+    verifyPublishedSource: boolean;
   },
   context: TContext
 ): Promise<GithubPr> {
+  const expectedCommit = verifyPublishedSource
+    ? 'the planned published commit'
+    : "this submit's pushed commit";
   let pr = initial;
   for (let attempt = 0; attempt < 3; attempt++) {
     assertInputs();
@@ -342,7 +364,7 @@ async function confirmSubmittedHead(
     assertInputs();
     if (!context.engine.branchMatchesRemote(request.head))
       throw new ExitFailedError(
-        `Remote branch ${request.head} no longer confirms this submit's pushed commit (changed or unavailable); no PR changes were attempted.`
+        `Remote branch ${request.head} no longer confirms ${expectedCommit} (changed or unavailable); no PR changes were attempted.`
       );
     if (pr.number !== request.prNumber || pr.state !== 'OPEN')
       throw new ExitFailedError(
@@ -360,7 +382,7 @@ async function confirmSubmittedHead(
     }
   }
   throw new ExitFailedError(
-    `GitHub has not confirmed the commit pushed for ${request.head}; its remote branch still matches this submit. PR visibility remains unconfirmed after bounded reads; rerun submit to finish PR and dependency footer updates.`
+    `GitHub has not confirmed ${expectedCommit} for ${request.head}; its remote branch still matches this submit. PR visibility remains unconfirmed after bounded reads; rerun submit to finish PR and dependency footer updates.`
   );
 }
 
