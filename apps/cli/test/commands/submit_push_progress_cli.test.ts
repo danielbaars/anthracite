@@ -17,7 +17,7 @@ describe('submit push progress through the public CLI', function () {
     fixture.succeed('submit');
     const before = fixture.prs();
     const heads = fixture.git('ls-remote', '--heads', 'origin');
-    const pushes = recordPushHooks(fixture);
+    const pushes = fixture.recordPushHooks();
 
     const preview = fixture.succeed('submit', '--always', '--dry-run');
     expect(preview).to.include('Push (--always): feature');
@@ -49,7 +49,7 @@ describe('submit push progress through the public CLI', function () {
     fixture.branch('first', 'base');
     fixture.branch('blocked', 'first');
     fixture.branch('later', 'blocked');
-    const pushes = recordPushHooks(fixture);
+    const pushes = fixture.recordPushHooks();
     fixture.env.ANTHRACITE_TEST_REJECT_PUSH = 'refs/heads/blocked';
     const args = ['submit', '--assignees', '@me'];
 
@@ -109,27 +109,3 @@ describe('submit push progress through the public CLI', function () {
     );
   });
 });
-
-function recordPushHooks(fixture: SubmitCliFixture): () => string[] {
-  const marker = path.join(fixture.root, 'pre-push.log');
-  const hooks = path.join(fixture.root, 'push-hooks');
-  fs.mkdirSync(hooks);
-  fixture.git('config', 'core.hooksPath', hooks);
-  fixture.env.ANTHRACITE_TEST_PUSH_LOG = marker;
-  fs.writeFileSync(
-    path.join(hooks, 'pre-push'),
-    [
-      '#!/bin/sh',
-      'input=$(cat)',
-      'ref=${input%% *}',
-      'printf "%s\\n" "${ref:-<empty>}" >> "$ANTHRACITE_TEST_PUSH_LOG"',
-      'if [ "${ANTHRACITE_TEST_REJECT_PUSH:-}" = "${ref:-<empty>}" ]; then exit 1; fi',
-      '',
-    ].join('\n'),
-    { mode: 0o755 }
-  );
-  return () =>
-    fs.existsSync(marker)
-      ? fs.readFileSync(marker, 'utf8').trim().split('\n')
-      : [];
-}

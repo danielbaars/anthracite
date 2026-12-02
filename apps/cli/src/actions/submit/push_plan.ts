@@ -10,6 +10,7 @@ type PublishedHead = {
   ref: string;
   head: string;
   endpoints: readonly string[];
+  prEndpoint: string;
 };
 
 export type SubmitPushPlan =
@@ -18,6 +19,7 @@ export type SubmitPushPlan =
 
 type PushSettings = {
   endpoints: string[];
+  prEndpoint: string;
   config: Map<string, string[]>;
   mappings: { from: string; to: string }[];
 };
@@ -44,7 +46,13 @@ export function planSubmitPushes(
         return [branch, { kind: 'push' }];
       return [
         branch,
-        { kind: 'published', ref, head, endpoints: settings.endpoints },
+        {
+          kind: 'published',
+          ref,
+          head,
+          endpoints: settings.endpoints,
+          prEndpoint: settings.prEndpoint,
+        },
       ];
     })
   );
@@ -55,9 +63,15 @@ export function assertPublishedSubmitHead(
   branch: string,
   planned: PublishedHead
 ): void {
+  const sourceRef = `refs/heads/${branch}`;
   const settings = readPushSettings(remote);
+  const changedPublication = () =>
+    new ExitFailedError(
+      `Cannot verify the already published head of ${branch}: local inputs or the remote destinations changed or are unavailable. Inspect and rerun submit.`
+    );
   if (
     !settings ||
+    settings.prEndpoint !== planned.prEndpoint ||
     settings.endpoints.length !== planned.endpoints.length ||
     !settings.endpoints.every(
       (url, index) => url === planned.endpoints[index]
@@ -66,12 +80,22 @@ export function assertPublishedSubmitHead(
     !settings.endpoints.every(
       (endpoint) =>
         readRemoteRefs(endpoint, planned.ref)?.get(planned.ref) === planned.head
-    ) ||
-    getSha(`refs/heads/${branch}`) !== planned.head
+    )
+  )
+    throw changedPublication();
+
+  // A verified push ref also covers the named PR source when both resolve to it.
+  const sourceWasVerified =
+    sourceRef === planned.ref &&
+    settings.endpoints.includes(settings.prEndpoint);
+  if (
+    !sourceWasVerified &&
+    readRemoteRefs(remote, sourceRef)?.get(sourceRef) !== planned.head
   )
     throw new ExitFailedError(
-      `Cannot verify the already published head of ${branch}: local inputs or the push destination changed or are unavailable. Inspect and rerun submit.`
+      `Remote PR source ${branch} does not confirm the planned commit; inspect and rerun submit.`
     );
+  if (getSha(sourceRef) !== planned.head) throw changedPublication();
 }
 
 function readPushSettings(remote: string): PushSettings | undefined {
@@ -99,7 +123,9 @@ function readPushSettings(remote: string): PushSettings | undefined {
     !['', 'no'].includes(config.get('push.recursesubmodules')?.at(-1) ?? '') ||
     config.has('push.pushoption') ||
     config.has(`remotes.${remote}`) ||
-    config.has(`${key}.receivepack`) ||
+    ['proxy', 'proxyauthmethod', 'receivepack', 'uploadpack', 'vcs'].some(
+      (setting) => config.has(`${key}.${setting}`)
+    ) ||
     [
       ...(config.get(`${key}.url`) ?? []),
       ...(config.get(`${key}.pushurl`) ?? []),
@@ -114,7 +140,16 @@ function readPushSettings(remote: string): PushSettings | undefined {
     '--',
     remote,
   ]);
-  if (!endpoints?.length || endpoints.some((endpoint) => !endpoint)) return;
+  const prEndpoints = readGitLines(['remote', 'get-url', '--', remote]);
+  if (
+    !endpoints?.length ||
+    prEndpoints?.length !== 1 ||
+    [...endpoints, ...prEndpoints].some(
+      (endpoint) => !usesKnownTransport(endpoint)
+    )
+  )
+    return;
+  const [prEndpoint] = prEndpoints;
   // ls-remote treats URL rewrites and remote aliases independently of push.
   if (
     endpoints.some(
@@ -139,7 +174,17 @@ function readPushSettings(remote: string): PushSettings | undefined {
       return;
     mappings.push({ from, to });
   }
-  return { endpoints, config, mappings };
+  return { endpoints, prEndpoint, config, mappings };
+}
+
+function usesKnownTransport(endpoint: string): boolean {
+  // Git's helper protocol can independently implement upload-pack and receive-pack.
+  const scheme = /^([^/:]+):\/\//.exec(endpoint)?.[1];
+  return (
+    !!endpoint &&
+    !/^[^/:]+::/.test(endpoint) &&
+    (!scheme || ['file', 'git', 'ssh', 'http', 'https'].includes(scheme))
+  );
 }
 
 function destinationRef(

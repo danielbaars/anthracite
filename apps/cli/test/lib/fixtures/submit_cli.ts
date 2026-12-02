@@ -154,6 +154,29 @@ export class SubmitCliFixture {
   clearCalls(): void {
     fs.writeFileSync(this.log, '');
   }
+  recordPushHooks(): () => string[] {
+    const marker = path.join(this.root, 'pre-push.log');
+    const hooks = path.join(this.root, 'push-hooks');
+    fs.mkdirSync(hooks);
+    this.git('config', 'core.hooksPath', hooks);
+    this.env.ANTHRACITE_TEST_PUSH_LOG = marker;
+    fs.writeFileSync(
+      path.join(hooks, 'pre-push'),
+      [
+        '#!/bin/sh',
+        'input=$(cat)',
+        'ref=${input%% *}',
+        'printf "%s\\n" "${ref:-<empty>}" >> "$ANTHRACITE_TEST_PUSH_LOG"',
+        'if [ "${ANTHRACITE_TEST_REJECT_PUSH:-}" = "${ref:-<empty>}" ]; then exit 1; fi',
+        '',
+      ].join('\n'),
+      { mode: 0o755 }
+    );
+    return () =>
+      fs.existsSync(marker)
+        ? fs.readFileSync(marker, 'utf8').trim().split('\n')
+        : [];
+  }
   remoteSha(branch: string): string {
     return this.git('ls-remote', 'origin', `refs/heads/${branch}`).split(
       /\s/
