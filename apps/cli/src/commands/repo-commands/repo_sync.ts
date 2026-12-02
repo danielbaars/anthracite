@@ -1,6 +1,8 @@
 import yargs from 'yargs';
 import { syncAction } from '../../actions/sync/sync';
 import { abandonSync } from '../../actions/sync/sync_abandon';
+import { archiveSyncReconciliation } from '../../actions/sync/sync_reconciliation_archive';
+import { TGlobalArguments } from '../../lib/global_arguments';
 import { graphite } from '../../lib/runner';
 
 const args = {
@@ -9,6 +11,20 @@ const args = {
       'End only the owned sync locally, retaining reached work and recovery evidence, even after raw Git abort; residual conflicts/files still require deliberate handling.',
     type: 'boolean',
     default: false,
+  },
+  'archive-reconciliation': {
+    describe:
+      'Archive a pending reconciliation by its exact surviving branch name.',
+    type: 'string',
+    requiresArg: true,
+  },
+  'dry-run': {
+    describe: 'Preview an archive without changing local state.',
+    type: 'boolean',
+  },
+  yes: {
+    describe: 'Confirm only the named reconciliation archive.',
+    type: 'boolean',
   },
   pull: {
     describe: `Pull the trunk branch from remote.`,
@@ -51,7 +67,8 @@ const args = {
     alias: 'r',
   },
 } as const;
-type argsT = yargs.Arguments<yargs.InferredOptionTypes<typeof args>>;
+type argsT = yargs.Arguments<yargs.InferredOptionTypes<typeof args>> &
+  TGlobalArguments;
 
 export const command = 'sync';
 export const canonical = 'repo sync';
@@ -60,7 +77,10 @@ export const description =
   'Refresh existing tracked open-PR feature heads across the configured trunk, pull trunk, clean eligible merged/closed branches and repair affected tracked stacks by default. Preserve verified unpublished local commits and equivalent restacks; publication remains separate. No-pull skips only trunk; no-delete suppresses cleanup. Explicit force may reset a divergent trunk, but never authorizes feature overwrite.';
 export const builder = args;
 export const handler = async (argv: argsT): Promise<void> => {
-  if (argv.abort) {
+  const archive = argv['archive-reconciliation'];
+  const hasArchiveOptions =
+    argv['dry-run'] !== undefined || argv.yes !== undefined;
+  if (argv.abort || archive !== undefined || hasArchiveOptions) {
     const conflict = process.argv.slice(2).find((value) => {
       if (!value.startsWith('--')) return /^-[^-]*[pdfr]/.test(value);
       const option = value
@@ -82,6 +102,28 @@ export const handler = async (argv: argsT): Promise<void> => {
       ].includes(option);
     });
     try {
+      if (archive !== undefined) {
+        if (argv.abort || conflict) {
+          throw new Error(
+            `--archive-reconciliation cannot be combined with --abort or explicit sync options${
+              conflict ? ` (${conflict})` : ''
+            }.`
+          );
+        }
+        await archiveSyncReconciliation({
+          branch: archive,
+          dryRun: argv['dry-run'] ?? false,
+          yes: argv.yes ?? false,
+          interactive: argv.interactive,
+          quiet: argv.quiet,
+        });
+        return;
+      }
+      if (hasArchiveOptions) {
+        throw new Error(
+          '--dry-run and --yes require --archive-reconciliation.'
+        );
+      }
       if (conflict)
         throw new Error(
           `--abort cannot be combined with explicit sync options (${conflict}).`
@@ -104,7 +146,7 @@ export const handler = async (argv: argsT): Promise<void> => {
         deleteAll: argv['delete-all'],
         showDeleteProgress: argv['show-delete-progress'],
         restack: argv.restack,
-        debug: argv.debug === true,
+        debug: Boolean(argv.debug),
       },
       context
     );
