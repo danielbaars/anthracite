@@ -40,6 +40,21 @@ When sync asks for a decision, keeping the local commits replays them onto the v
 
 A reconciled branch returns to the active stack after its head and parent agree. Cleanup still requires its usual authorization and must wait until the old tip is no longer needed. A later submit is a separate operation. Finish or resolve pending reconciliation with a compatible Anthracite build before downgrading.
 
+### Archive a pending reconciliation
+
+When you want to put pending work aside, use the preview shown in the full or short log. Select the entry by its exact surviving branch name. For example, a survivor named `feature` uses these commands.
+
+```sh
+an sync --archive-reconciliation 'feature' --dry-run
+an sync --archive-reconciliation 'feature'
+```
+
+The preview displays the original local branches, the archive destinations, and the pending entry that will be cleared. The second command requests confirmation in a terminal. In an authorized noninteractive call, use `--yes` with the same branch name in place of `--dry-run`.
+
+The archive retains both original tips, tracking data and recovery evidence. It clears the selected pending entry and retires the original local branch names. The output shows the archive refs and provides `git log` commands to inspect the saved commits and a `git cat-file -p` command for the record. Archive branches live outside the tracked stack. This operation is local and offline. It leaves the checkout, other pending entries, and all GitHub PRs in place.
+
+If an original name is already missing, complete saved evidence can still support an archive. An occupied branch, dependent work or changed evidence blocks the operation and leaves the pending entry available. Retry the same named operation after an interruption to preview the pending case or locate its completed archive. An unfinished archive still requires explicit confirmation. `an sync --abort` ends a supported active sync and has its own recovery flow.
+
 ## Options and authority
 
 |Option|Meaning|
@@ -49,6 +64,7 @@ A reconciled branch returns to the active stack after its head and parent agree.
 |`--delete-all`|Default false. Supplies confirmation only for already eligible local cleanup; it grants no trunk reset or feature-overwrite authority.|
 |`--restack` / `--no-restack`|Default true. Controls automatic local maintenance; no-restack retains incoming updates and approved cleanup/parent changes, and names pending repair.|
 |`--abort`|Candidate: ends only the owned sync locally, preserving reached work and recovery evidence. Refuses explicit combinations with other sync update/cleanup options.|
+|`--archive-reconciliation <branch>`|Archives one named pending reconciliation. Use `--dry-run` to preview and explicit confirmation or `--yes` to apply.|
 |`--force`|Retains separate sync trunk-reset and cleanup-consent powers. It does not authorize silently overwriting divergent feature work.|
 
 Existing `-p`, `-d`, `-r`, `-f` and progress options remain available. Explicit boolean forms follow the same rules across all three routes. No new refresh switch or persistent preference is introduced.

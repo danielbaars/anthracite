@@ -123,6 +123,7 @@ export function getSyncReconciliationDisplay(context: TContext): {
         (name) =>
           name !== entry.branch && name !== entry.formerParent && live.has(name)
       );
+      const survivor = `'${entry.branch.replace(/'/g, `'\\''`)}'`;
       return [
         `  ${entry.branch} (PR #${entry.pullRequest}): replay onto ${entry.pullRequestBase} pending.`,
         `    Former parent: ${
@@ -133,6 +134,7 @@ export function getSyncReconciliationDisplay(context: TContext): {
         ...(dependents.length
           ? [`    Deferred dependents: ${dependents.sort().join(', ')}.`]
           : []),
+        `    Preview local archive: an sync --archive-reconciliation ${survivor} --dry-run`,
       ];
     }),
   ];

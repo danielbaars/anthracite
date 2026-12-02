@@ -14,7 +14,7 @@ const args = {
   },
   'archive-reconciliation': {
     describe:
-      'Archive a pending reconciliation by its exact surviving branch name.',
+      'Archive a pending reconciliation by its exact surviving branch name. This retains commits and tracking data and prints local archive refs for git log. Use --dry-run to inspect, then confirm in a terminal or with --yes. --abort ends an active sync.',
     type: 'string',
     requiresArg: true,
   },
