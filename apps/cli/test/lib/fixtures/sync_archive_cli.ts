@@ -128,3 +128,72 @@ export function prepareIndependentSyncArchive(
   fixture.ok('checkout', 'main');
   return local;
 }
+
+/** Proxy ref transactions without closing stdin between prepare and commit. */
+export function writeArchiveTransactionShim(
+  file: string,
+  phases: {
+    readonly beforePrepare?: string;
+    readonly afterPrepare?: string;
+    readonly beforeCommit?: string;
+    readonly afterCommit?: string;
+  }
+): void {
+  fs.writeFileSync(
+    file,
+    `#!${process.execPath}
+const fs = require('fs');
+const child = require('child_process');
+const args = process.argv.slice(2);
+if (!args.includes('update-ref') || !args.includes('-z') || !args.includes('--no-deref') || args.includes('--git-dir')) {
+  process.exit(child.spawnSync('/usr/bin/git', args, {stdio:'inherit'}).status ?? 1);
+}
+let native, input = '', remaining = '', output = '', prepared = false, ended = false;
+function flush() {
+  if (!prepared) return;
+  if (remaining.includes('commit\\0')) { ${phases.beforeCommit ?? ''} }
+  if (remaining) native.stdin.write(remaining);
+  remaining = '';
+  if (ended) native.stdin.end();
+}
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', chunk => {
+  remaining += chunk;
+  if (!native) {
+    const boundary = remaining.indexOf('\\0prepare\\0');
+    if (boundary < 0) return;
+    const end = boundary + '\\0prepare\\0'.length;
+    input = remaining.slice(0, end);
+    remaining = remaining.slice(end);
+    ${phases.beforePrepare ?? ''}
+    native = child.spawn('/usr/bin/git', args, {stdio:['pipe','pipe','inherit']});
+    native.stdin.on('error', () => {});
+    native.on('close', status => {
+      if (status === 0 && output.includes('commit: ok\\n')) { ${
+        phases.afterCommit ?? ''
+      } }
+      process.exit(status ?? 1);
+    });
+    native.stdout.setEncoding('utf8');
+    native.stdout.on('data', chunk => {
+      output += chunk;
+      if (!prepared && output.includes('prepare: ok\\n')) {
+        prepared = true;
+        ${phases.afterPrepare ?? ''}
+      }
+      process.stdout.write(chunk);
+      flush();
+    });
+    native.stdin.write(input);
+  }
+  flush();
+});
+process.stdin.on('end', () => {
+  ended = true;
+  if (!native) process.exit(1);
+  flush();
+});
+`,
+    { mode: 0o755 }
+  );
+}

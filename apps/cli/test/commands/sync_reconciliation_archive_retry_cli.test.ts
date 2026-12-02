@@ -2,7 +2,10 @@ import { expect } from 'chai';
 import fs from 'fs-extra';
 import path from 'path';
 import { FrozenGetFixture } from '../lib/fixtures/frozen_get_cli';
-import { prepareSyncArchive } from '../lib/fixtures/sync_archive_cli';
+import {
+  prepareSyncArchive,
+  writeArchiveTransactionShim,
+} from '../lib/fixtures/sync_archive_cli';
 
 const archiveArgs = ['sync', '--archive-reconciliation', 'child'];
 
@@ -165,27 +168,18 @@ function interruptArchive(
   fixture.commandTimeoutMs = 60_000;
   const git = path.join(fixture.bin, 'git');
   const marker = path.join(fixture.root, 'interrupted');
-  fs.writeFileSync(
-    git,
-    `#!${process.execPath}
-const args = process.argv.slice(2);
-const run = () => require('child_process').spawnSync('/usr/bin/git', args, { stdio: 'inherit' });
-if (args.includes('update-ref') && args.includes('--stdin') && args.includes('--no-deref') && !args.includes('--git-dir')) {
-  const input = require('fs').readFileSync(0);
-  const localRun = () => require('child_process').spawnSync('/usr/bin/git', args, { input, stdio: ['pipe', 'inherit', 'inherit'] });
-  const after = ${JSON.stringify(when)} === 'after';
-  if (!after || input.includes(Buffer.from('delete refs/gt-metadata/sync-reconciliation/state\\0'))) {
-    if (after && localRun().status !== 0) process.exit(1);
-    require('fs').writeFileSync(${JSON.stringify(marker)}, 'observed');
-    process.kill(process.ppid, 'SIGKILL');
-    process.exit(1);
-  }
-  process.exit(localRun().status ?? 1);
-}
-process.exit(run().status ?? 1);
-`,
-    { mode: 0o755 }
-  );
+  const interrupt = `
+fs.writeFileSync(${JSON.stringify(marker)}, 'observed');
+process.kill(process.ppid, 'SIGKILL');
+process.exit(1);
+`;
+  writeArchiveTransactionShim(git, {
+    beforePrepare: when === 'before' ? interrupt : undefined,
+    afterCommit:
+      when === 'after'
+        ? `if (input.includes('delete refs/gt-metadata/sync-reconciliation/state\\0')) { ${interrupt} }`
+        : undefined,
+  });
   try {
     expect(fixture.run([...archiveArgs, '--yes']).status).to.equal(null);
     expect(fs.readFileSync(marker, 'utf8')).to.equal('observed');
