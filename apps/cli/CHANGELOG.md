@@ -1,5 +1,35 @@
 # Changelog
 
+## [0.10.0](https://github.com/danielbaars/anthracite/compare/v0.9.5...v0.10.0) (2026-12-02)
+
+
+### Features
+
+* **sync:** archive one pending reconciliation safely ([#231](https://github.com/danielbaars/anthracite/issues/231)) ([7da8712](https://github.com/danielbaars/anthracite/commit/7da87126acfcc58e82bf29ef60620c4f54dad671))
+* **sync:** explain merged-parent reconciliation evidence ([5331fb0](https://github.com/danielbaars/anthracite/commit/5331fb0115c8a288a8a976633cdbd3b172a2e0e4)), closes [#222](https://github.com/danielbaars/anthracite/issues/222)
+* **sync:** expose reconciliation archive guidance ([#234](https://github.com/danielbaars/anthracite/issues/234)) ([eab7a5c](https://github.com/danielbaars/anthracite/commit/eab7a5c1e7a9aedaf25e025720ea18b8831d5187))
+* **sync:** reconcile with explicitly selected published work ([8ce2c9c](https://github.com/danielbaars/anthracite/commit/8ce2c9c9c06a02b229e96d1115f8f2428dd3a8ce)), closes [#224](https://github.com/danielbaars/anthracite/issues/224)
+* **sync:** replay retained local work onto verified trunk ([7cde7d1](https://github.com/danielbaars/anthracite/commit/7cde7d113e0f421d428338958fb0a4a59e8db525))
+* **sync:** retain unresolved branches after a parent merge ([b649844](https://github.com/danielbaars/anthracite/commit/b649844771a04d5dd4d3f15ff76cbd973317ae0d))
+
+
+### Bug Fixes
+
+* **cli:** clarify sync reconciliation output ([#229](https://github.com/danielbaars/anthracite/issues/229)) ([4f70357](https://github.com/danielbaars/anthracite/commit/4f703576c9e3fd8cfd7ed6989abbffb87295133b))
+* **cli:** disclose explicit submit pushes and partial progress ([ab35b8c](https://github.com/danielbaars/anthracite/commit/ab35b8cd35b1b1aaf5b056d8f85e8c0d705f0a46)), closes [#239](https://github.com/danielbaars/anthracite/issues/239)
+* **cli:** skip verified unchanged submit pushes ([8b09281](https://github.com/danielbaars/anthracite/commit/8b0928152487f06391b955ada8b9274629469080)), closes [#237](https://github.com/danielbaars/anthracite/issues/237)
+* **cli:** verify named PR source before skipped-push writes ([a34583c](https://github.com/danielbaars/anthracite/commit/a34583c6e4813d854a0453b06029fedac91df8e9))
+* **cli:** verify published PR source before creation ([7a4df22](https://github.com/danielbaars/anthracite/commit/7a4df22bcefb50898f217a7fe6e08ee36c4cf637))
+* **sync:** archive reconciliation with absent branches ([#232](https://github.com/danielbaars/anthracite/issues/232)) ([b6adcee](https://github.com/danielbaars/anthracite/commit/b6adcee93f87f31153f4ebf0f1719d717d2f4b1d))
+* **sync:** bind reconciliation choice to owned recovery ([943c0a0](https://github.com/danielbaars/anthracite/commit/943c0a087d043061e9f2ac8be707e3c50499c7a6))
+* **sync:** guard new worktrees during archive retirement ([d1618ca](https://github.com/danielbaars/anthracite/commit/d1618ca8adf8bdb08a2a26999f407fcb8add4b79))
+* **sync:** preserve archive evidence across ref interruptions ([9240bc8](https://github.com/danielbaars/anthracite/commit/9240bc8f711320bec9c5795f45ee4d954f70e5fc))
+* **sync:** recover interrupted reconciliation archives ([#233](https://github.com/danielbaars/anthracite/issues/233)) ([a3649b7](https://github.com/danielbaars/anthracite/commit/a3649b7133bef9b6e1493287e4375d8e3c49e91a))
+* **sync:** report the actual reconciliation choice ([f7b6520](https://github.com/danielbaars/anthracite/commit/f7b652065a94ef817dd1485dd50f7de7ab3f5514))
+* **sync:** resume retained reconciliation safely ([a405708](https://github.com/danielbaars/anthracite/commit/a405708110ec174cf494e8ba6d224a30369d545e))
+* **sync:** retain strict empty-range handling for routine restacks ([b256fd2](https://github.com/danielbaars/anthracite/commit/b256fd276e4c26a8474f3cc89b7b2e29499c2406)), closes [#222](https://github.com/danielbaars/anthracite/issues/222)
+* **sync:** scope deferred reconciliation to affected branches ([b579602](https://github.com/danielbaars/anthracite/commit/b579602dd28ee8afcb2e0c75538a9a1be7408a3a))
+
 ## [0.9.5](https://github.com/danielbaars/anthracite/compare/v0.9.4...v0.9.5) (2026-11-19)
 
 
