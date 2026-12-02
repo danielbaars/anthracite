@@ -29,7 +29,7 @@ export async function syncPrInfo(
         context.engine.getBaseRevision(branchName) ||
       !isDeepStrictEqual(
         prFields(metadata.prInfo),
-        prFields(context.engine.getPrInfo(branchName))
+        prFields(context.engine.getPrInfo(branchName, { persisted: true }))
       )
     )
       throw new ExitFailedError(

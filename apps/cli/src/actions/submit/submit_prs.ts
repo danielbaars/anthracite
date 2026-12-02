@@ -28,19 +28,33 @@ type TSubmittedPR = {
   response: TSubmittedPRResponse;
 };
 
+// Keep PR, local cache and role effects in order, with their partial-failure reports.
+// eslint-disable-next-line max-lines-per-function
 export async function submitPullRequest(
-  submissionInfo: TPRSubmissionInfo,
-  context: TContext,
-  plannedMetadata: Map<string, string>
+  {
+    submissionInfo,
+    plannedMetadata,
+    assertPublished,
+  }: {
+    submissionInfo: TPRSubmissionInfo;
+    plannedMetadata: Map<string, string>;
+    assertPublished?: () => void;
+  },
+  context: TContext
 ): Promise<void> {
   const assertInputs = (): void =>
     assertSubmitInputs(submissionInfo[0], context, plannedMetadata);
+  const assertBeforeWrite = (): void => {
+    assertPublished?.();
+    assertInputs();
+  };
   assertInputs();
   const pr = await requestServerToSubmitPR({
     submissionInfo,
     repo: githubRepoSlug(context),
     context,
     assertInputs,
+    assertBeforeWrite,
   });
 
   if (pr.response.status === 'error') {
@@ -97,7 +111,7 @@ export async function submitPullRequest(
         repo: githubRepoSlug(context),
       },
       reviewers,
-      assertInputs
+      { assertInputs, assertBeforeWrite }
     );
   } catch (error) {
     throw new ExitFailedError(
@@ -125,7 +139,7 @@ export async function submitPullRequest(
         repo: githubRepoSlug(context),
       },
       pr.request.assignees ?? [],
-      assertInputs
+      { assertInputs, assertBeforeWrite }
     );
   } catch (error) {
     throw new ExitFailedError(
@@ -153,11 +167,13 @@ async function requestServerToSubmitPR({
   repo,
   context,
   assertInputs,
+  assertBeforeWrite,
 }: {
   context: TContext;
   submissionInfo: TPRSubmissionInfo;
   repo: string;
   assertInputs: () => void;
+  assertBeforeWrite: () => void;
 }): Promise<TSubmittedPR> {
   const request = submissionInfo[0];
 
@@ -167,6 +183,7 @@ async function requestServerToSubmitPR({
       repo,
       context,
       assertInputs,
+      assertBeforeWrite,
     });
 
     return {
@@ -190,11 +207,13 @@ async function submitPrToGithub({
   repo,
   context,
   assertInputs,
+  assertBeforeWrite,
 }: {
   request: TSubmittedPRRequest;
   repo: string;
   context: TContext;
   assertInputs: () => void;
+  assertBeforeWrite: () => void;
 }): Promise<TSubmittedPRResponse> {
   let prInfo = await getGithubPr(request.head, context, 'open');
   assertInputs();
@@ -203,6 +222,7 @@ async function submitPrToGithub({
       throw new Error(
         `PR target changed for ${request.head}; inspect and rerun submit before updating the newly discovered PR.`
       );
+    assertBeforeWrite();
     assertBranchEditable(request.head);
     const result = execFileSync('gh', [
       'pr',
@@ -257,7 +277,7 @@ async function submitPrToGithub({
 
   if (editArgs.length) {
     await assertOpenSubmitTarget(request.head, prInfo.number, context);
-    assertInputs();
+    assertBeforeWrite();
     assertBranchEditable(request.head);
     execFileSync('gh', [
       'pr',
@@ -272,7 +292,7 @@ async function submitPrToGithub({
 
   if (request.draft !== undefined && request.draft !== prInfo.isDraft) {
     await assertOpenSubmitTarget(request.head, prInfo.number, context);
-    assertInputs();
+    assertBeforeWrite();
     assertBranchEditable(request.head);
     execFileSync('gh', [
       'pr',

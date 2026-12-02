@@ -46,7 +46,10 @@ function readAssignees(target: AssigneeTarget): string[] {
 export function requestAssignees(
   target: AssigneeTarget,
   assignees: readonly string[],
-  assertInputs: () => void
+  {
+    assertInputs,
+    assertBeforeWrite,
+  }: { assertInputs: () => void; assertBeforeWrite: () => void }
 ): void {
   if (!assignees.length) return;
   const before = readAssignees(target);
@@ -56,7 +59,7 @@ export function requestAssignees(
   );
   if (!additions.length) return;
   assertBranchEditable(target.head);
-  assertInputs();
+  assertBeforeWrite();
   let failure: unknown;
   try {
     execFileSync(
