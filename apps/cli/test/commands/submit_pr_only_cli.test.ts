@@ -22,7 +22,7 @@ describe('submit PR-only operations', function () {
     const body = 'Published description\n\nSecond paragraph';
     const bodyFile = path.join(fixture.root, 'description.md');
     fs.writeFileSync(bodyFile, body);
-    const pushCount = recordPushCalls(fixture);
+    const pushes = fixture.recordPushHooks();
     fixture.clearCalls();
     const args = [
       'submit',
@@ -43,7 +43,7 @@ describe('submit PR-only operations', function () {
     expect(prWrites(fixture)).to.deep.equal([]);
     fixture.succeed(...args);
 
-    expect(pushCount()).to.equal(0);
+    expect(pushes()).to.deep.equal([]);
     expect(fixture.remoteSha('feature')).to.equal(head);
     expect(fixture.git('ls-remote', '--heads', 'origin')).to.equal(remoteHeads);
     const [pr] = fixture.prs();
@@ -92,18 +92,16 @@ describe('submit PR-only operations', function () {
       expect(fixture.remoteSha('feature')).not.to.equal(localHead);
       const remoteHeads = fixture.git('ls-remote', '--heads', 'origin');
       const prs = fixture.prs();
-      const pushCount = recordPushCalls(fixture);
+      const pushes = fixture.recordPushHooks();
       fixture.clearCalls();
 
       const result = fixture.cli('submit', '--title', 'Approved title');
 
       expect(result.status, result.stdout + result.stderr).to.equal(1);
       expect(result.stderr).to.include(
-        action === 'open'
-          ? 'Remote PR source feature'
-          : 'Remote branch feature no longer confirms the planned published commit'
+        'Remote PR source feature does not confirm the planned commit'
       );
-      expect(pushCount()).to.equal(0);
+      expect(pushes()).to.deep.equal([]);
       expect(fixture.git('ls-remote', '--heads', 'origin')).to.equal(
         remoteHeads
       );
@@ -136,7 +134,7 @@ describe('submit PR-only operations', function () {
     const body = 'New child description';
     const bodyFile = path.join(fixture.root, 'description.md');
     fs.writeFileSync(bodyFile, body);
-    const pushCount = recordPushCalls(fixture);
+    const pushes = fixture.recordPushHooks();
     fixture.clearCalls();
     const args = [
       'submit',
@@ -160,7 +158,7 @@ describe('submit PR-only operations', function () {
     expect(prWrites(fixture)).to.deep.equal([]);
     fixture.succeed(...args);
 
-    expect(pushCount()).to.equal(0);
+    expect(pushes()).to.deep.equal([]);
     expect(fixture.git('ls-remote', '--heads', 'origin')).to.equal(remoteHeads);
     const [updatedBase, updatedChild] = fixture.prs();
     expect(updatedBase).to.deep.equal({
@@ -189,7 +187,7 @@ describe('submit PR-only operations', function () {
     const description = 'Fresh base description';
     fixture.setPrs([{ ...base, body: description }, child]);
     const remoteHeads = fixture.git('ls-remote', '--heads', 'origin');
-    const pushCount = recordPushCalls(fixture);
+    const pushes = fixture.recordPushHooks();
     fixture.clearCalls();
 
     expect(fixture.succeed('submit', '--dry-run')).to.include(
@@ -205,27 +203,10 @@ describe('submit PR-only operations', function () {
     fixture.succeed('submit');
     expect(prWrites(fixture)).to.deep.equal([]);
     expect(fixture.prs()).to.deep.equal(expected);
-    expect(pushCount()).to.equal(0);
+    expect(pushes()).to.deep.equal([]);
     expect(fixture.git('ls-remote', '--heads', 'origin')).to.equal(remoteHeads);
   });
 });
-
-function recordPushCalls(fixture: SubmitCliFixture): () => number {
-  const marker = path.join(fixture.root, 'pre-push.log');
-  const hooks = path.join(fixture.root, 'push-hooks');
-  fs.mkdirSync(hooks);
-  fixture.git('config', 'core.hooksPath', hooks);
-  fixture.env.ANTHRACITE_TEST_PUSH_LOG = marker;
-  fs.writeFileSync(
-    path.join(hooks, 'pre-push'),
-    '#!/bin/sh\ncat >/dev/null\nprintf "run\\n" >> "$ANTHRACITE_TEST_PUSH_LOG"\n',
-    { mode: 0o755 }
-  );
-  return () =>
-    fs.existsSync(marker)
-      ? fs.readFileSync(marker, 'utf8').trim().split('\n').length
-      : 0;
-}
 
 function prWrites(fixture: SubmitCliFixture): string[][] {
   return fixture

@@ -20,6 +20,8 @@ describe('submit metadata confirmation and retries', function () {
   it('npm metadata: reports failed metadata and safely retries unchanged code', () => {
     fixture.branch('target', 'main');
     fixture.succeed('submit');
+    const head = fixture.remoteSha('target');
+    const pushes = fixture.recordPushHooks();
     const file = path.join(fixture.root, 'body.md');
     fs.writeFileSync(file, 'Approved replacement');
     fixture.env.ANTHRACITE_TEST_GH_BODY_FAILURE_HEAD = 'target';
@@ -33,7 +35,8 @@ describe('submit metadata confirmation and retries', function () {
     expect(failed.status).to.equal(1);
     expect(failed.stderr)
       .to.include('metadata')
-      .and.include('was already pushed');
+      .and.include('Push skipped for already published head target.');
+    expect(pushes()).to.deep.equal([]);
     expect(fixture.prs()).to.have.length(1);
     delete fixture.env.ANTHRACITE_TEST_GH_BODY_FAILURE_HEAD;
     fixture.clearCalls();
@@ -47,6 +50,8 @@ describe('submit metadata confirmation and retries', function () {
     fixture.clearCalls();
     fixture.succeed('submit', '--title', 'Approved title', '--body-file', file);
     expect(fixture.calls().some((call) => call[1] === 'edit')).to.equal(false);
+    expect(pushes()).to.deep.equal([]);
+    expect(fixture.remoteSha('target')).to.equal(head);
   });
 
   it('npm metadata: retries after creation and a partial footer failure without a duplicate PR', () => {

@@ -227,8 +227,6 @@ async function submitPrToGithub({
       throw new Error(
         `PR target changed for ${request.head}; inspect and rerun submit before updating the newly discovered PR.`
       );
-    if (verifyPublishedSource)
-      await assertPublishedPrSource(request.head, context);
     assertBeforeWrite();
     assertBranchEditable(request.head);
     const result = execFileSync('gh', [
@@ -326,18 +324,6 @@ async function submitPrToGithub({
     prNumber: prInfo.number,
     prURL: prInfo.url,
   };
-}
-
-async function assertPublishedPrSource(
-  branch: string,
-  context: TContext
-): Promise<void> {
-  // The named PR head can differ from a configured Git push destination.
-  await context.engine.populateRemoteShas();
-  if (!context.engine.branchMatchesRemote(branch))
-    throw new ExitFailedError(
-      `Remote PR source ${branch} does not confirm the planned commit; inspect and rerun submit before creating the PR.`
-    );
 }
 
 async function confirmSubmittedHead(

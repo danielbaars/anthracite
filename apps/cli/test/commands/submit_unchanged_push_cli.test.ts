@@ -27,7 +27,7 @@ describe('submit with already published branches', function () {
     const localRefs = fixture.git('show-ref');
     const remoteHeads = fixture.git('ls-remote', '--heads', 'origin');
     const prs = fixture.prs();
-    const pushes = recordPushHooks(fixture);
+    const pushes = fixture.recordPushHooks();
     fixture.clearCalls();
 
     const output = fixture.succeed(
@@ -57,7 +57,7 @@ describe('submit with already published branches', function () {
     const parent = ancestors[ancestors.length - 1];
     fixture.branch('target', parent);
     const head = fixture.git('rev-parse', 'target');
-    const pushes = recordPushHooks(fixture);
+    const pushes = fixture.recordPushHooks();
     const before = fixture.prs();
     const localHeads = fixture.git('show-ref');
     const remoteHeads = fixture.git('ls-remote', '--heads', 'origin');
@@ -129,7 +129,7 @@ describe('submit push destination verification', function () {
       'remote.origin.push',
       'refs/heads/feature:refs/heads/mapped'
     );
-    const pushes = recordPushHooks(fixture);
+    const pushes = fixture.recordPushHooks();
 
     const output = fixture.succeed('submit', '--title', 'First title');
     expect(output).to.include('PR only (already published): feature');
@@ -163,30 +163,86 @@ describe('submit push destination verification', function () {
     expect(fixture.prs()[0].title).to.equal('Second title');
   });
 
-  it('refuses a role write when the push ref disappears during its GitHub read', () => {
-    const mirror = path.join(fixture.root, 'mirror.git');
-    fixture.git('clone', '--bare', fixture.remote, mirror);
-    fixture.git('config', 'remote.origin.pushurl', mirror);
-    const pushes = recordPushHooks(fixture);
-    const originalPrs = fixture.prs();
-    removeMirrorRefDuringAssigneeRead(fixture, mirror);
-
-    const result = fixture.cli('submit', '--assignees', 'somebody');
-    expect(result.status, result.stdout + result.stderr).to.equal(1);
-    expect(result.stderr).to.include(
-      'Cannot verify the already published head of feature'
+  it('uses the guarded push when a named transport can route writes elsewhere', () => {
+    const destination = path.join(fixture.root, 'write.git');
+    fixture.git('init', '--bare', destination);
+    fixture.git('config', 'remote.origin.vcs', 'submitfixture');
+    fixture.env.ANTHRACITE_TEST_READ_REMOTE = fixture.remote;
+    fixture.env.ANTHRACITE_TEST_WRITE_REMOTE = destination;
+    fs.writeFileSync(
+      path.join(fixture.root, 'bin', 'git-remote-submitfixture'),
+      [
+        '#!/bin/sh',
+        'IFS= read -r command',
+        '[ "$command" = capabilities ] || exit 1',
+        'printf "connect\\n\\n"',
+        'IFS= read -r command',
+        'case "$command" in',
+        '  "connect git-receive-pack") printf "\\n"; exec git-receive-pack "$ANTHRACITE_TEST_WRITE_REMOTE";;',
+        '  "connect git-upload-pack") printf "\\n"; exec git-upload-pack "$ANTHRACITE_TEST_READ_REMOTE";;',
+        'esac',
+        'exit 1',
+        '',
+      ].join('\n'),
+      { mode: 0o755 }
     );
+    const pushes = fixture.recordPushHooks();
+    const head = fixture.remoteSha('feature');
+    const args = ['submit', '--title', 'Approved title', '--force'];
+
+    expect(fixture.succeed(...args, '--dry-run')).to.include('Push: feature');
     expect(pushes()).to.deep.equal([]);
-    expect(fixture.prs()).to.deep.equal(originalPrs);
+    fixture.succeed(...args);
+    expect(pushes()).to.deep.equal(['refs/heads/feature']);
     expect(
-      fixture.calls().filter((call) => call.includes('--add-assignee'))
-    ).to.deep.equal([]);
-    expect(fixture.git('ls-remote', mirror, 'refs/heads/feature')).to.equal('');
+      fixture.git('--git-dir', destination, 'rev-parse', 'refs/heads/feature')
+    ).to.equal(head);
+    expect(fixture.prs()[0].title).to.equal('Approved title');
   });
+
+  for (const changed of ['push destination', 'named PR source']) {
+    it(`refuses a role write when the ${changed} disappears during its GitHub read`, () => {
+      const mirror = path.join(fixture.root, 'mirror.git');
+      fixture.git('clone', '--bare', fixture.remote, mirror);
+      fixture.git('config', 'remote.origin.pushurl', mirror);
+      const pushes = fixture.recordPushHooks();
+      const originalPrs = fixture.prs();
+      const head = fixture.remoteSha('feature');
+      const changedRepo =
+        changed === 'push destination' ? mirror : fixture.remote;
+      const preservedRepo =
+        changed === 'push destination' ? fixture.remote : mirror;
+      removeRefDuringAssigneeRead(fixture, changedRepo);
+
+      const result = fixture.cli('submit', '--assignees', 'somebody');
+      expect(result.status, result.stdout + result.stderr).to.equal(1);
+      expect(result.stderr).to.include(
+        changed === 'push destination'
+          ? 'Cannot verify the already published head of feature'
+          : 'Remote PR source feature does not confirm the planned commit'
+      );
+      expect(pushes()).to.deep.equal([]);
+      expect(fixture.prs()).to.deep.equal(originalPrs);
+      expect(
+        fixture.calls().filter((call) => call.includes('--add-assignee'))
+      ).to.deep.equal([]);
+      expect(
+        fixture.git('ls-remote', changedRepo, 'refs/heads/feature')
+      ).to.equal('');
+      expect(
+        fixture.git(
+          '--git-dir',
+          preservedRepo,
+          'rev-parse',
+          'refs/heads/feature'
+        )
+      ).to.equal(head);
+    });
+  }
 
   for (const change of ['changed', 'deleted', 'unavailable', 'rerouted']) {
     it(`refuses an already published branch when the planned destination is ${change}`, () => {
-      const pushes = recordPushHooks(fixture);
+      const pushes = fixture.recordPushHooks();
       const originalPrs = fixture.prs();
       const tip = fixture.remoteSha('feature');
       const main = fixture.remoteSha('main');
@@ -278,7 +334,7 @@ function changePushDestination(
   return ['git', 'config', 'remote.origin.pushurl', mirror];
 }
 
-function removeMirrorRefDuringAssigneeRead(
+function removeRefDuringAssigneeRead(
   fixture: SubmitCliFixture,
   mirror: string
 ): void {
@@ -305,31 +361,4 @@ process.exitCode = result.status ?? 1;
 `,
     { mode: 0o755 }
   );
-}
-
-function recordPushHooks(fixture: SubmitCliFixture): () => string[] {
-  const marker = path.join(fixture.root, 'pre-push.log');
-  const hooks = path.join(fixture.root, 'push-hooks');
-  fs.mkdirSync(hooks);
-  fixture.git('config', 'core.hooksPath', hooks);
-  fixture.env.ANTHRACITE_TEST_PUSH_LOG = marker;
-  fs.writeFileSync(
-    path.join(hooks, 'pre-push'),
-    [
-      '#!/bin/sh',
-      'input=$(cat)',
-      'if [ -z "$input" ]; then input="<empty>"; fi',
-      'printf "%s\\n" "$input" >> "$ANTHRACITE_TEST_PUSH_LOG"',
-      '',
-    ].join('\n'),
-    { mode: 0o755 }
-  );
-  return () =>
-    fs.existsSync(marker)
-      ? fs
-          .readFileSync(marker, 'utf8')
-          .trim()
-          .split('\n')
-          .map((line) => line.split(' ')[0])
-      : [];
 }
