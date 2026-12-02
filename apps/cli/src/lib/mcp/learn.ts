@@ -103,6 +103,15 @@ decision. Noninteractive sync preserves local work, and ordinary stack commands
 cannot automatically publish or rewrite the deferred branches. The partial
 completion report names outstanding work.
 
+To archive one pending reconciliation locally, preview with literal args
+["sync", "--archive-reconciliation", "survivor", "--dry-run"]. Use the exact
+surviving branch shown in the log. Apply the same operation with --yes instead
+of --dry-run only with explicit user consent. A successful archive retains the
+original commits, tracking data and recovery record, and prints local archive
+refs. Use the printed Git commands to inspect the archive. This route clears
+only the selected pending entry and leaves GitHub PRs and the checkout alone.
+It is separate from sync --abort, which ends a supported active sync.
+
 A real owned sync conflict returns cli_error. Resolve deliberately in the printed
 original project and use an continue/cont in a fresh call. The saved sync intent
 retains pinned sources, graph, consent, remaining phases and checkout policy;

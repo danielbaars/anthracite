@@ -4,12 +4,19 @@ import { FrozenGetFixture } from './frozen_get_cli';
 /** Use ordinary sync to produce the retained entry before testing its archive. */
 export function prepareSyncArchive(
   fixture: FrozenGetFixture,
-  options?: { readonly dependent?: boolean }
+  options?: { readonly dependent?: boolean; readonly survivor?: string }
 ): string {
-  fixture.ok('get', 'child', '--unfrozen');
+  const survivor = options?.survivor ?? 'child';
+  const previousParents = { parent: 'main', child: 'parent' };
+  if (survivor !== 'child') {
+    fixture.git(fixture.producer, 'branch', survivor, 'child');
+    fixture.git(fixture.producer, 'push', 'origin', survivor);
+    fs.writeJsonSync(fixture.prs, { ...previousParents, [survivor]: 'parent' });
+  }
+  fixture.ok('get', survivor, '--unfrozen');
   fixture.ok('sync', '--no-pull', '--no-delete', '--no-restack');
-  if (options?.dependent) fixture.ok('create', 'dependent', '--onto', 'child');
-  fixture.ok('checkout', 'child');
+  if (options?.dependent) fixture.ok('create', 'dependent', '--onto', survivor);
+  fixture.ok('checkout', survivor);
   const local = fixture.commit(fixture.consumer, 'local.txt', 'local work');
   fixture.git(fixture.producer, 'switch', 'parent');
   fixture.commit(fixture.producer, 'parent.txt', 'published parent revision');
@@ -21,11 +28,11 @@ export function prepareSyncArchive(
     '--onto',
     'main',
     fixture.oldParent,
-    'child'
+    survivor
   );
-  fixture.git(fixture.producer, 'push', '--force', 'origin', 'main', 'child');
+  fixture.git(fixture.producer, 'push', '--force', 'origin', 'main', survivor);
   fixture.git(fixture.remote, 'update-ref', '-d', 'refs/heads/parent');
-  fs.writeJsonSync(fixture.prs, { parent: 'main', child: 'main' });
+  fs.writeJsonSync(fixture.prs, { ...previousParents, [survivor]: 'main' });
   fs.writeJsonSync(fixture.identities, {
     prOverrides: { parent: { state: 'MERGED' } },
   });
