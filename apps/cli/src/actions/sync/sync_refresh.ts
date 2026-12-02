@@ -280,6 +280,8 @@ function findDeferredMergeSurvivors(
       metadata: node.previousMetadata,
       formerParent,
       formerParentHead,
+      formerParentMetadata:
+        getSha(`refs/branch-metadata/${formerParent}`) || undefined,
       mergedHead: parent.headRefOid,
       formerParentPr: parent.number,
       pullRequest: node.pullRequestNumber,

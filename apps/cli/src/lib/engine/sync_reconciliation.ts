@@ -5,7 +5,7 @@ import { runGitCommand } from '../git/runner';
 import { readMetadataRef } from './metadata_ref';
 
 const namespace = 'refs/gt-metadata/sync-reconciliation';
-const stateRef = `${namespace}/state`;
+export const syncReconciliationStateRef = `${namespace}/state`;
 const oid = z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/);
 /** Literal components of refs/heads, without Git's shorthand expansion. */
 export const reconciliationBranchName = z
@@ -41,6 +41,7 @@ export const syncReconciliationEntrySchema = z
     metadata: oid,
     formerParent: reconciliationBranchName,
     formerParentHead: oid,
+    formerParentMetadata: oid.optional(),
     mergedHead: oid,
     formerParentPr: z.number().int().positive(),
     pullRequest: z.number().int().positive(),
@@ -62,7 +63,7 @@ export type ReconciliationState = {
 };
 
 export function readSyncReconciliation(): ReconciliationState {
-  const revision = getSha(stateRef);
+  const revision = getSha(syncReconciliationStateRef);
   if (!revision) return { revision, entries: [] };
   const raw = runGitCommand({
     args: ['--no-replace-objects', 'cat-file', 'blob', revision],
@@ -90,10 +91,13 @@ function reconciliationPins(
     formerParentHead,
     publishedHead,
     metadata,
+    formerParentMetadata,
   } of entries) {
     for (const tip of [head, base, formerParentHead, publishedHead])
       pins.set(`${namespace}/commits/${tip}`, tip);
-    pins.set(`${namespace}/metadata/${metadata}`, metadata);
+    for (const id of [metadata, formerParentMetadata]) {
+      if (id) pins.set(`${namespace}/metadata/${id}`, id);
+    }
   }
   return pins;
 }
@@ -149,7 +153,10 @@ export function retainSyncReconciliation(
     (entry, index) => entry !== before.entries[index]
   );
   for (const entry of [...additions, ...changedSources]) {
-    for (const [ref, revision] of captureDeferralRefs(entry)) {
+    for (const [ref, revision] of captureDeferralRefs(
+      entry,
+      additions.includes(entry)
+    )) {
       if (expected.has(ref) && expected.get(ref) !== revision)
         throw new ExitFailedError(
           'Sync reconciliation inputs disagree. Retry sync.'
@@ -177,8 +184,8 @@ export function retainSyncReconciliation(
   );
   const updates = [
     before.revision
-      ? `update ${stateRef}\0${metadata}\0${before.revision}\0`
-      : `create ${stateRef}\0${metadata}\0`,
+      ? `update ${syncReconciliationStateRef}\0${metadata}\0${before.revision}\0`
+      : `create ${syncReconciliationStateRef}\0${metadata}\0`,
     ...[...expected].map(([ref, revision]) => `verify ${ref}\0${revision}\0`),
     ...[...changed].map(([ref, revision]) =>
       getSha(ref)
@@ -197,7 +204,10 @@ export function retainSyncReconciliation(
   });
 }
 
-function captureDeferralRefs(entry: SyncReconciliation): [string, string][] {
+function captureDeferralRefs(
+  entry: SyncReconciliation,
+  isNew: boolean
+): [string, string][] {
   const metaRef = `refs/branch-metadata/${entry.branch}`;
   const revision = getSha(metaRef);
   const metadata = readMetadataRef(entry.branch);
@@ -213,6 +223,14 @@ function captureDeferralRefs(entry: SyncReconciliation): [string, string][] {
     [metaRef, revision],
     [`refs/heads/${entry.branch}`, entry.head],
     [`refs/heads/${entry.formerParent}`, entry.formerParentHead],
+    ...(isNew && entry.formerParentMetadata
+      ? [
+          [
+            `refs/branch-metadata/${entry.formerParent}`,
+            entry.formerParentMetadata,
+          ] satisfies [string, string],
+        ]
+      : []),
   ];
 }
 
@@ -328,12 +346,13 @@ export function finishSyncReconciliation(
   });
 }
 
-/** Attach archive or replay proof to the same guarded retirement transaction. */
-export function retireSyncReconciliation(
+export function planSyncReconciliationStateRetirement(
   before: ReconciliationState,
-  entry: SyncReconciliation,
-  options: { readonly updates: readonly string[]; readonly archival?: true }
-): void {
+  entry: SyncReconciliation
+): {
+  readonly stateUpdate: string;
+  readonly unusedPins: ReadonlyMap<string, string>;
+} {
   const remaining = before.entries.filter(
     ({ branch }) => branch !== entry.branch
   );
@@ -346,27 +365,35 @@ export function retireSyncReconciliation(
       })
     : '';
   const neededPins = reconciliationPins(remaining);
-  const pins = [...reconciliationPins([entry])].flatMap(([ref, revision]) => {
-    if (!neededPins.has(ref)) return [`delete ${ref}\0${revision}\0`];
-    return options.archival ? [`verify ${ref}\0${revision}\0`] : [];
-  });
+  return {
+    stateUpdate: metadata
+      ? `update ${syncReconciliationStateRef}\0${metadata}\0${before.revision}\0`
+      : `delete ${syncReconciliationStateRef}\0${before.revision}\0`,
+    unusedPins: new Map(
+      [...reconciliationPins([entry])].filter(([ref]) => !neededPins.has(ref))
+    ),
+  };
+}
+
+function retireSyncReconciliation(
+  before: ReconciliationState,
+  entry: SyncReconciliation,
+  options: { readonly updates: readonly string[] }
+): void {
+  const { stateUpdate, unusedPins } = planSyncReconciliationStateRetirement(
+    before,
+    entry
+  );
   runGitCommand({
-    args: [
-      '-c',
-      'core.hooksPath=/dev/null',
-      'update-ref',
-      ...(options.archival ? ['--no-deref'] : []),
-      '--stdin',
-      '-z',
-    ],
+    args: ['-c', 'core.hooksPath=/dev/null', 'update-ref', '--stdin', '-z'],
     options: {
       input: [
         'start\0',
-        metadata
-          ? `update ${stateRef}\0${metadata}\0${before.revision}\0`
-          : `delete ${stateRef}\0${before.revision}\0`,
+        stateUpdate,
         ...options.updates,
-        ...pins,
+        ...[...unusedPins].map(
+          ([ref, revision]) => `delete ${ref}\0${revision}\0`
+        ),
         'prepare\0',
         'commit\0',
       ].join(''),

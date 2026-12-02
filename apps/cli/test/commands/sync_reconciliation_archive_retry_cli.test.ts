@@ -162,6 +162,7 @@ function interruptArchive(
   fixture: FrozenGetFixture,
   when: 'before' | 'after'
 ): void {
+  fixture.commandTimeoutMs = 60_000;
   const git = path.join(fixture.bin, 'git');
   const marker = path.join(fixture.root, 'interrupted');
   fs.writeFileSync(
@@ -169,13 +170,17 @@ function interruptArchive(
     `#!${process.execPath}
 const args = process.argv.slice(2);
 const run = () => require('child_process').spawnSync('/usr/bin/git', args, { stdio: 'inherit' });
-if (args.includes('update-ref') && args.includes('--stdin') && args.includes('--no-deref')) {
-  if (${JSON.stringify(
-    when
-  )} === 'after' && run().status !== 0) process.exit(1);
-  require('fs').writeFileSync(${JSON.stringify(marker)}, 'observed');
-  process.kill(process.ppid, 'SIGKILL');
-  process.exit(1);
+if (args.includes('update-ref') && args.includes('--stdin') && args.includes('--no-deref') && !args.includes('--git-dir')) {
+  const input = require('fs').readFileSync(0);
+  const localRun = () => require('child_process').spawnSync('/usr/bin/git', args, { input, stdio: ['pipe', 'inherit', 'inherit'] });
+  const after = ${JSON.stringify(when)} === 'after';
+  if (!after || input.includes(Buffer.from('delete refs/gt-metadata/sync-reconciliation/state\\0'))) {
+    if (after && localRun().status !== 0) process.exit(1);
+    require('fs').writeFileSync(${JSON.stringify(marker)}, 'observed');
+    process.kill(process.ppid, 'SIGKILL');
+    process.exit(1);
+  }
+  process.exit(localRun().status ?? 1);
 }
 process.exit(run().status ?? 1);
 `,

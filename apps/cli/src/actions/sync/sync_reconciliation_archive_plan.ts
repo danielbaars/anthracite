@@ -10,11 +10,12 @@ import {
   reconciliationBranchName,
   SyncReconciliation,
   syncReconciliationEntrySchema,
+  syncReconciliationStateRef,
 } from '../../lib/engine/sync_reconciliation';
 import { ExitFailedError } from '../../lib/errors';
 import { getCurrentBranchName } from '../../lib/git/branch_ops';
 import { gitEnvironmentOverrides } from '../../lib/git/environment_overrides';
-import { runGitCommand } from '../../lib/git/runner';
+import { CommandFailedError, runGitCommand } from '../../lib/git/runner';
 import { getOtherWorktreeBranches } from '../../lib/git/worktrees';
 import { assertNoPendingLanding } from '../../lib/landing_progress';
 import { repoConfigFactory } from '../../lib/spiffy/repo_config_spf';
@@ -27,23 +28,35 @@ const tracking = z.object({
   prInfo: z.object({ number: z.number().optional() }).optional(),
 });
 
+const originalRoles = [
+  'survivor',
+  'formerParent',
+  'survivorMetadata',
+  'formerParentMetadata',
+] as const;
+
 export const syncReconciliationArchiveSchema = z
   .object({
     version: z.literal(1),
     entry: syncReconciliationEntrySchema,
     formerParentMetadata: oid,
+    initiallyMissing: z.array(z.enum(originalRoles)),
   })
   .strict();
 export type SyncReconciliationArchive = z.infer<
   typeof syncReconciliationArchiveSchema
 >;
-type ArchivePlan = {
+export type ArchivePlan = {
   readonly state: ReconciliationState;
   readonly record: SyncReconciliationArchive;
   readonly locations: ReturnType<typeof archiveLocations>;
   readonly archiveRefs: readonly (readonly [string, string])[];
   readonly retirementLines: readonly string[];
-  readonly guardedUpdates: readonly string[];
+  readonly originals: readonly (readonly [string, string])[];
+  readonly stateGuard: string;
+  readonly guards: readonly string[];
+  readonly archiveUpdates: readonly string[];
+  readonly pinUpdates: readonly string[];
 };
 
 const archiveNamespace = 'refs/gt-metadata/sync-reconciliation-archive';
@@ -111,10 +124,10 @@ export function archiveRefRevision(ref: string): string {
   });
 }
 
-export function planSyncReconciliationArchive(branch: string): ArchivePlan {
-  if (!reconciliationBranchName.safeParse(branch).success) {
-    throw new ExitFailedError('Specify the exact surviving branch name.');
-  }
+export function planSyncReconciliationArchive(
+  branch: string,
+  previous?: SyncReconciliationArchive
+): ArchivePlan {
   assertArchiveAvailable();
   const state = readSyncReconciliation();
   const entries = state.entries.filter((entry) => entry.branch === branch);
@@ -131,37 +144,38 @@ export function planSyncReconciliationArchive(branch: string): ArchivePlan {
     throw new ExitFailedError(`Invalid archive participants for ${branch}.`);
   }
   assertArchiveParticipants(entry, state.entries);
+  if (archiveRefRevision(syncReconciliationStateRef) !== state.revision) {
+    throw new ExitFailedError(
+      'Pending reconciliation changed during archive planning.'
+    );
+  }
   const { formerParentMetadata, originalHeads, originalRefs } =
-    verifyParticipants(entry);
+    verifyParticipants(entry, trunk, previous);
   const record: SyncReconciliationArchive = {
     version: 1,
     entry,
     formerParentMetadata,
+    initiallyMissing:
+      previous?.initiallyMissing ??
+      originalRoles.filter((_, index) => !originalRefs[index][1]),
   };
-  const locations = archiveLocations(record);
-  const pins = [...getSyncReconciliationPins(entry)];
-  for (const [ref, revision] of pins) {
-    const type = ref.includes('/commits/') ? 'commit' : 'blob';
-    if (
-      archiveRefRevision(ref) !== revision ||
-      archiveGit(['cat-file', '-t', revision], { allowMissing: true }) !== type
-    ) {
-      throw new ExitFailedError(
-        `Missing or changed pinned evidence for ${branch}: ${ref}.`
-      );
-    }
+  if (previous && JSON.stringify(record) !== JSON.stringify(previous)) {
+    throw new ExitFailedError(
+      `A new pending reconciliation for ${branch} overlaps a previous archive. Both records are preserved.`
+    );
   }
+  const locations = archiveLocations(record);
   const archiveRefs = archiveEvidenceRefs(record);
   const unusedArchiveTracking = [
     locations.survivor,
     locations.formerParent,
   ].map((name) => `refs/branch-metadata/${name}`);
-  const conflicts = archiveRefs
-    .map(([ref]) => ref)
-    .concat(`${locations.root}/record`, unusedArchiveTracking);
-  const occupied = conflicts.find((ref) => archiveRefRevision(ref));
-  if (occupied)
-    throw new ExitFailedError(`Archive reference already exists: ${occupied}.`);
+  const archiveUpdates = planArchiveRefs({
+    archiveRefs,
+    receipt: `${locations.root}/record`,
+    unusedArchiveTracking,
+    retry: previous !== undefined,
+  });
   const retirementLines = originalHeads.map(([ref, revision], index) => {
     const destination =
       index === 0 ? locations.survivor : locations.formerParent;
@@ -169,26 +183,113 @@ export function planSyncReconciliationArchive(branch: string): ArchivePlan {
       revision ? 'Retire' : 'Already missing:'
     } ${ref} -> ${destination}`;
   });
-  const guardedUpdates = [
-    ...originalRefs.map(([ref, revision]) =>
-      revision ? `delete ${ref}\0${revision}\0` : `verify ${ref}\0\0`
-    ),
-    ...unusedArchiveTracking.map((ref) => `verify ${ref}\0\0`),
-  ];
   return {
     state,
     record,
     locations,
     archiveRefs,
     retirementLines,
-    guardedUpdates,
+    originals: originalRefs,
+    stateGuard: verifyArchiveRef(syncReconciliationStateRef, state.revision),
+    guards: unusedArchiveTracking.map((ref) => verifyArchiveRef(ref)),
+    archiveUpdates,
+    pinUpdates: planSourcePins(
+      state,
+      entry,
+      !archiveUpdates.some((update) => update.startsWith('create '))
+    ),
   };
 }
 
-function verifyParticipants(entry: SyncReconciliation): {
+export function verifyArchiveRef(ref: string, revision = ''): string {
+  return `verify ${ref}\0${revision}\0`;
+}
+
+function planArchiveRefs(options: {
+  readonly archiveRefs: ArchivePlan['archiveRefs'];
+  readonly receipt: string;
+  readonly unusedArchiveTracking: readonly string[];
+  readonly retry: boolean;
+}): string[] {
+  const allRefs = archiveGit(['for-each-ref', '--format=%(refname)']).split(
+    '\n'
+  );
+  const expected = options.archiveRefs
+    .map(([ref]) => ref)
+    .concat(options.receipt, options.unusedArchiveTracking);
+  for (const candidate of expected) {
+    const conflict = allRefs.find(
+      (ref) =>
+        ref.startsWith(candidate + '/') ||
+        candidate.startsWith(ref + '/') ||
+        (ref === candidate &&
+          (!options.retry || options.unusedArchiveTracking.includes(ref)))
+    );
+    if (conflict) {
+      throw new ExitFailedError(
+        `Archive reference already exists: ${conflict}.`
+      );
+    }
+  }
+  return options.archiveRefs.map(([ref, revision]) => {
+    const actual = archiveRefRevision(ref);
+    const type =
+      ref.startsWith('refs/heads/') || ref.includes('/commits/')
+        ? 'commit'
+        : 'blob';
+    if (
+      actual &&
+      (actual !== revision ||
+        archiveGit(['cat-file', '-t', revision], { allowMissing: true }) !==
+          type)
+    ) {
+      throw new ExitFailedError(
+        `Archive reference ${ref} is missing or changed.`
+      );
+    }
+    return actual
+      ? verifyArchiveRef(ref, revision)
+      : `create ${ref}\0${revision}\0`;
+  });
+}
+
+function planSourcePins(
+  state: ReconciliationState,
+  entry: SyncReconciliation,
+  archiveIsPrepared: boolean
+): string[] {
+  const shared = new Set(
+    state.entries
+      .filter((other) => other !== entry)
+      .flatMap((other) => [...getSyncReconciliationPins(other).keys()])
+  );
+  return [...getSyncReconciliationPins(entry)].map(([ref, revision]) => {
+    const actual = archiveRefRevision(ref);
+    if (!actual && archiveIsPrepared && !shared.has(ref))
+      return verifyArchiveRef(ref);
+    const type = ref.includes('/commits/') ? 'commit' : 'blob';
+    if (
+      actual !== revision ||
+      archiveGit(['cat-file', '-t', revision], { allowMissing: true }) !== type
+    ) {
+      throw new ExitFailedError(
+        `Missing or changed pinned evidence for ${entry.branch}: ${ref}.`
+      );
+    }
+    return shared.has(ref)
+      ? verifyArchiveRef(ref, revision)
+      : `delete ${ref}\0${revision}\0`;
+  });
+}
+
+function verifyParticipants(
+  entry: SyncReconciliation,
+  trunk: string,
+  previous?: SyncReconciliationArchive
+): {
   readonly formerParentMetadata: string;
-  readonly originalHeads: readonly (readonly [string, string])[];
-  readonly originalRefs: readonly (readonly [string, string])[];
+  readonly originalHeads: ArchivePlan['originals'];
+  readonly originalRefs: ArchivePlan['originals'];
 } {
   const originalHeads = [
     { name: entry.branch, head: entry.head },
@@ -205,11 +306,23 @@ function verifyParticipants(entry: SyncReconciliation): {
   });
   const survivorMetadataRef = `refs/branch-metadata/${entry.branch}`;
   const activeSurvivorMetadata = archiveRefRevision(survivorMetadataRef);
+  const canResumeRetirement = previous
+    ? archiveEvidenceRefs(previous).every(
+        ([ref, oid]) => archiveRefRevision(ref) === oid
+      )
+    : false;
   const survivorMetadata =
-    activeSurvivorMetadata || (originalHeads[0][1] ? '' : entry.metadata);
-  const parentMetadata = archiveRefRevision(
-    `refs/branch-metadata/${entry.formerParent}`
-  );
+    activeSurvivorMetadata ||
+    (!originalHeads[0][1] || canResumeRetirement ? entry.metadata : '');
+  const parentRef = `refs/branch-metadata/${entry.formerParent}`;
+  const activeParentMetadata = archiveRefRevision(parentRef);
+  const knownParentMetadata =
+    entry.formerParentMetadata ?? previous?.formerParentMetadata;
+  const parentMetadata =
+    activeParentMetadata ||
+    (!originalHeads[1][1] || canResumeRetirement
+      ? knownParentMetadata ?? ''
+      : '');
   const survivor = readTracking(survivorMetadata, entry.branch);
   const parent = readTracking(parentMetadata, entry.formerParent);
   if (
@@ -227,21 +340,46 @@ function verifyParticipants(entry: SyncReconciliation): {
     !parent.parentBranchName ||
     !parent.parentBranchRevision ||
     (parent.prInfo?.number !== undefined &&
-      parent.prInfo.number !== entry.formerParentPr)
+      parent.prInfo.number !== entry.formerParentPr) ||
+    (knownParentMetadata
+      ? parentMetadata !== knownParentMetadata
+      : parent.parentBranchName !== entry.pullRequestBase ||
+        parent.parentBranchName !== trunk ||
+        !isArchiveAncestor(
+          parent.parentBranchRevision,
+          entry.formerParentHead
+        ) ||
+        !isArchiveAncestor(parent.parentBranchRevision, `refs/heads/${trunk}`))
   ) {
     throw new ExitFailedError(
       `Could not verify tracking data for ${entry.formerParent}; reconciliation retained.`
     );
   }
-  return {
-    formerParentMetadata: parentMetadata,
-    originalHeads,
-    originalRefs: [
-      ...originalHeads,
-      [survivorMetadataRef, activeSurvivorMetadata],
-      [`refs/branch-metadata/${entry.formerParent}`, parentMetadata],
-    ],
-  };
+  const originalRefs = [
+    ...originalHeads,
+    [survivorMetadataRef, activeSurvivorMetadata],
+    [parentRef, activeParentMetadata],
+  ] satisfies ArchivePlan['originals'];
+  const reappeared = originalRefs.find(
+    ([, revision], index) =>
+      revision && previous?.initiallyMissing.includes(originalRoles[index])
+  );
+  if (reappeared) {
+    throw new ExitFailedError(
+      `Original reference ${reappeared[0]} reappeared; the pending case and archive are preserved.`
+    );
+  }
+  return { formerParentMetadata: parentMetadata, originalHeads, originalRefs };
+}
+
+function isArchiveAncestor(base: string, head: string): boolean {
+  try {
+    archiveGit(['merge-base', '--is-ancestor', base, head]);
+    return true;
+  } catch (error) {
+    if (error instanceof CommandFailedError) return false;
+    throw error;
+  }
 }
 
 function readTracking(
@@ -264,7 +402,7 @@ function readTracking(
   return {};
 }
 
-function assertArchiveParticipants(
+export function assertArchiveParticipants(
   entry: SyncReconciliation,
   entries: readonly SyncReconciliation[]
 ): void {
@@ -286,11 +424,16 @@ function assertArchiveParticipants(
     '--format=%(refname:lstrip=2)',
     'refs/heads',
   ]).split('\n');
-  const edges = liveBranches.filter(Boolean).flatMap((branchName) => {
+  const liveNames = new Set(liveBranches.filter(Boolean));
+  const edges: { branchName: string; parentBranchName: string }[] = [];
+  const reachable = new Set(liveNames);
+  for (const branchName of reachable) {
     const revision = archiveRefRevision(`refs/branch-metadata/${branchName}`);
     const { parentBranchName } = readTracking(revision, branchName);
-    return parentBranchName ? [{ branchName, parentBranchName }] : [];
-  });
+    if (!parentBranchName) continue;
+    edges.push({ branchName, parentBranchName });
+    reachable.add(parentBranchName);
+  }
   for (const scope of projectSyncReconciliationDisplay(entries, edges)) {
     if (scope.entry !== entry) {
       const shared = names.find((name) => scope.branches.has(name));
@@ -301,7 +444,7 @@ function assertArchiveParticipants(
       continue;
     }
     const dependents = [...scope.branches].filter(
-      (name) => !names.includes(name) && liveBranches.includes(name)
+      (name) => !names.includes(name) && liveNames.has(name)
     );
     if (dependents.length) {
       throw new ExitFailedError(
@@ -313,7 +456,7 @@ function assertArchiveParticipants(
   }
 }
 
-function assertArchiveAvailable(): void {
+export function assertArchiveAvailable(): string[] {
   if (gitEnvironmentOverrides.some((key) => process.env[key] !== undefined)) {
     throw new ExitFailedError(
       'Archive without Git repository or index overrides.'
@@ -354,4 +497,5 @@ function assertArchiveAvailable(): void {
       );
     }
   }
+  return [...directories].sort();
 }
