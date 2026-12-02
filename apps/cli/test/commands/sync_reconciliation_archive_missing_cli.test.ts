@@ -114,17 +114,26 @@ describe('sync CLI archiving missing reconciliation branches', function () {
         parentRef,
         parentMetadata
       );
+      const parentPin = `refs/gt-metadata/sync-reconciliation/metadata/${parentMetadata}`;
+      fixture.git(
+        fixture.consumer,
+        'update-ref',
+        '-d',
+        parentPin,
+        parentMetadata
+      );
       const beforeParentRefusal = fixture.git(fixture.consumer, 'show-ref');
       const lostParent = fixture.run([...archiveChild, '--yes']);
       expect(lostParent.status, lostParent.output).to.equal(1);
       expect(lostParent.output).to.include(
-        'Could not verify tracking data for parent'
+        'Missing or changed pinned evidence for child'
       );
       expect(fixture.git(fixture.consumer, 'show-ref')).to.equal(
         beforeParentRefusal
       );
 
       fixture.git(fixture.consumer, 'update-ref', parentRef, parentMetadata);
+      fixture.git(fixture.consumer, 'update-ref', parentPin, parentMetadata);
       fixture.git(
         fixture.consumer,
         'update-ref',

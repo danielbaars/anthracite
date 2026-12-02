@@ -14,9 +14,11 @@ import {
   syncReconciliationArchiveSchema,
 } from './sync_reconciliation_archive_plan';
 
-export function readCompletedSyncReconciliationArchive(
+export function readSyncReconciliationArchive(
   branch: string
-): ReturnType<typeof archiveLocations> | undefined {
+):
+  | { readonly record: SyncReconciliationArchive; readonly completed: boolean }
+  | undefined {
   if (!reconciliationBranchName.safeParse(branch).success) {
     throw new ExitFailedError('Specify the exact surviving branch name.');
   }
@@ -51,12 +53,17 @@ export function readCompletedSyncReconciliationArchive(
       `Completed archive identity for ${branch} does not match ${receipt}.`
     );
   }
-  if (
-    readSyncReconciliation().entries.some((entry) => entry.branch === branch)
-  ) {
-    throw new ExitFailedError(
-      `A new pending reconciliation for ${branch} overlaps a previous archive. Both records are preserved.`
-    );
+  const pending = readSyncReconciliation().entries.find(
+    (entry) => entry.branch === branch
+  );
+  if (pending) {
+    if (JSON.stringify(pending) !== JSON.stringify(record.entry)) {
+      throw new ExitFailedError(
+        `A new pending reconciliation for ${branch} overlaps a previous archive. Both records are preserved.`
+      );
+    }
+    verifyEvidenceNamespace(record, refs);
+    return { record, completed: false };
   }
   for (const original of [record.entry.branch, record.entry.formerParent]) {
     if (
@@ -69,7 +76,7 @@ export function readCompletedSyncReconciliationArchive(
     }
   }
   verifyArchiveReferences(record, refs);
-  return locations;
+  return { record, completed: true };
 }
 
 function readArchiveRecord(receipt: string): SyncReconciliationArchive {
@@ -95,23 +102,27 @@ function readArchiveRecord(receipt: string): SyncReconciliationArchive {
   throw new ExitFailedError(`Completed archive record ${receipt} has changed.`);
 }
 
+function verifyEvidenceNamespace(
+  record: SyncReconciliationArchive,
+  refs: readonly string[]
+): readonly (readonly [string, string])[] {
+  const { root } = archiveLocations(record);
+  const expected = archiveEvidenceRefs(record);
+  const allowed = new Set([`${root}/record`, ...expected.map(([ref]) => ref)]);
+  if (refs.some((ref) => !allowed.has(ref))) {
+    throw new ExitFailedError(
+      `Archive evidence for ${record.entry.branch} is conflicting.`
+    );
+  }
+  return expected;
+}
+
 function verifyArchiveReferences(
   record: SyncReconciliationArchive,
   refs: readonly string[]
 ): void {
   const locations = archiveLocations(record);
-  const expected = archiveEvidenceRefs(record);
-  const evidenceRefs = expected
-    .map(([ref]) => ref)
-    .filter((ref) => ref.startsWith(locations.root + '/'));
-  if (
-    refs.length !== evidenceRefs.length + 1 ||
-    evidenceRefs.some((ref) => !refs.includes(ref))
-  ) {
-    throw new ExitFailedError(
-      `Completed archive evidence for ${record.entry.branch} is incomplete or conflicting.`
-    );
-  }
+  const expected = verifyEvidenceNamespace(record, refs);
   for (const [ref, revision] of expected) {
     const type =
       ref.startsWith('refs/heads/') || ref.includes('/commits/')

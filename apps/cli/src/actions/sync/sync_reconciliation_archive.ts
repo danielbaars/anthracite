@@ -1,17 +1,20 @@
-import { retireSyncReconciliation } from '../../lib/engine/sync_reconciliation';
+import { planSyncReconciliationStateRetirement } from '../../lib/engine/sync_reconciliation';
 import { ExitFailedError, KilledError } from '../../lib/errors';
 import { resolveInteractionPolicy } from '../../lib/interaction_policy';
 import { gtPrompts } from '../../lib/utils/prompts_helpers';
-import { readCompletedSyncReconciliationArchive } from './sync_reconciliation_archive_complete';
+import { readSyncReconciliationArchive } from './sync_reconciliation_archive_complete';
 import {
   releaseInterruptedArchiveLock,
   withArchiveLock,
 } from './sync_reconciliation_archive_lock';
 import {
+  ArchivePlan,
   archiveGit,
   archiveLocations,
   planSyncReconciliationArchive,
+  verifyArchiveRef,
 } from './sync_reconciliation_archive_plan';
+import { withArchiveWorktreeHeads } from './sync_reconciliation_archive_worktrees';
 
 export async function archiveSyncReconciliation(options: {
   readonly branch: string;
@@ -20,8 +23,9 @@ export async function archiveSyncReconciliation(options: {
   readonly interactive?: boolean;
   readonly quiet?: boolean;
 }): Promise<void> {
-  const completed = readCompletedSyncReconciliationArchive(options.branch);
-  if (completed) {
+  const previous = readSyncReconciliationArchive(options.branch);
+  if (previous?.completed) {
+    const completed = archiveLocations(previous.record);
     if (options.yes && !options.dryRun) {
       releaseInterruptedArchiveLock(completed.root);
     }
@@ -31,7 +35,7 @@ export async function archiveSyncReconciliation(options: {
     );
     return;
   }
-  const plan = planSyncReconciliationArchive(options.branch);
+  const plan = planSyncReconciliationArchive(options.branch, previous?.record);
   const { entry } = plan.record;
   const { locations } = plan;
   process.stdout.write(
@@ -44,31 +48,111 @@ export async function archiveSyncReconciliation(options: {
   if (options.dryRun) return;
   if (!options.yes && !(await confirmArchive(options))) return;
 
-  withArchiveLock(locations.root, () => {
-    const current = planSyncReconciliationArchive(options.branch);
-    if (
-      current.state.revision !== plan.state.revision ||
-      current.locations.root !== locations.root ||
-      JSON.stringify(current.guardedUpdates) !==
-        JSON.stringify(plan.guardedUpdates)
-    ) {
-      throw new ExitFailedError(
-        'The archive plan changed after preview; inspect a fresh plan.'
-      );
-    }
+  await withArchiveLock(locations.root, async () => {
     const receipt = archiveGit(['hash-object', '-w', '--stdin'], {
-      input: JSON.stringify(current.record),
+      input: JSON.stringify(plan.record),
     });
-    retireSyncReconciliation(current.state, entry, {
-      archival: true,
-      updates: [
-        ...current.archiveRefs.map(([ref, oid]) => `create ${ref}\0${oid}\0`),
-        `create ${locations.root}/record\0${receipt}\0`,
-        ...current.guardedUpdates,
-      ],
+    const { stateUpdate } = planSyncReconciliationStateRetirement(
+      plan.state,
+      entry
+    );
+    const receiptRef = `${locations.root}/record`;
+    const receiptGuard = verifyArchiveRef(receiptRef, receipt);
+    await withArchiveWorktreeHeads((recheckWorktrees) => {
+      const current = recheckArchivePlan(plan);
+      if (!readSyncReconciliationArchive(entry.branch)) {
+        updateArchiveRefs([
+          current.stateGuard,
+          ...current.guards,
+          ...verifyOriginals(current),
+          `create ${receiptRef}\0${receipt}\0`,
+        ]);
+      }
+      updateArchiveRefs([
+        current.stateGuard,
+        ...current.guards,
+        ...verifyOriginals(current),
+        receiptGuard,
+        ...current.archiveUpdates,
+      ]);
+
+      const prepared = recheckArchivePlan(plan);
+      const archiveGuards = prepared.archiveRefs.map(([ref, oid]) =>
+        verifyArchiveRef(ref, oid)
+      );
+      recheckWorktrees();
+      updateArchiveRefs([
+        prepared.stateGuard,
+        ...prepared.guards,
+        receiptGuard,
+        ...archiveGuards,
+        ...prepared.originals.map(([ref, revision]) =>
+          revision ? `delete ${ref}\0${revision}\0` : verifyArchiveRef(ref)
+        ),
+      ]);
+
+      const retired = readPendingPlan(entry.branch);
+      if (
+        retired.state.revision !== plan.state.revision ||
+        retired.locations.root !== locations.root ||
+        retired.originals.some(([, revision]) => revision)
+      )
+        throw new ExitFailedError(
+          'Archive retirement changed; retry with a fresh preview.'
+        );
+      recheckWorktrees();
+      updateArchiveRefs([
+        ...retired.guards,
+        ...verifyOriginals(retired),
+        receiptGuard,
+        ...archiveGuards,
+        ...retired.pinUpdates,
+        stateUpdate,
+      ]);
     });
   });
   printArchive(`Archived reconciliation for ${entry.branch}`, locations);
+}
+
+function verifyOriginals(plan: ArchivePlan): string[] {
+  return plan.originals.map(([ref, revision]) =>
+    verifyArchiveRef(ref, revision)
+  );
+}
+
+function readPendingPlan(branch: string): ArchivePlan {
+  return planSyncReconciliationArchive(
+    branch,
+    readSyncReconciliationArchive(branch)?.record
+  );
+}
+
+function recheckArchivePlan(plan: ArchivePlan): ArchivePlan {
+  const current = readPendingPlan(plan.record.entry.branch);
+  if (
+    current.state.revision !== plan.state.revision ||
+    current.locations.root !== plan.locations.root ||
+    JSON.stringify(current.originals) !== JSON.stringify(plan.originals)
+  ) {
+    throw new ExitFailedError(
+      'The archive plan changed after preview; inspect a fresh plan.'
+    );
+  }
+  return current;
+}
+
+function updateArchiveRefs(updates: readonly string[]): void {
+  archiveGit(
+    [
+      '-c',
+      'core.hooksPath=/dev/null',
+      'update-ref',
+      '--no-deref',
+      '--stdin',
+      '-z',
+    ],
+    { input: ['start\0', ...updates, 'prepare\0', 'commit\0'].join('') }
+  );
 }
 
 function printArchive(

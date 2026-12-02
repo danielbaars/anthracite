@@ -38,7 +38,10 @@ function releaseProvenLock(lock: string, archive: string): void {
   }
 }
 
-export function withArchiveLock(archive: string, action: () => void): void {
+export async function withArchiveLock(
+  archive: string,
+  action: () => Promise<void>
+): Promise<void> {
   const lock = cacheLockPath();
   releaseProvenLock(lock, archive);
   const bytes = cuteString({ timestamp: Date.now(), pid: process.pid });
@@ -60,7 +63,7 @@ export function withArchiveLock(archive: string, action: () => void): void {
       }
       throw error;
     }
-    action();
+    await action();
   } finally {
     if (sameLock(lock, proof)) {
       releaseOwnedCacheLockFile(lock, process.pid, bytes);
