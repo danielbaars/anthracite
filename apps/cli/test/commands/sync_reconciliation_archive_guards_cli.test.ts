@@ -2,7 +2,10 @@ import { expect } from 'chai';
 import fs from 'fs-extra';
 import path from 'path';
 import { FrozenGetFixture } from '../lib/fixtures/frozen_get_cli';
-import { prepareSyncArchive } from '../lib/fixtures/sync_archive_cli';
+import {
+  prepareSyncArchive,
+  writeArchiveTransactionShim,
+} from '../lib/fixtures/sync_archive_cli';
 
 const archiveArgs = ['sync', '--archive-reconciliation', 'child'];
 
@@ -126,6 +129,138 @@ describe('sync CLI archive guards', function () {
   });
 });
 
+describe('sync CLI archive worktree registration', function () {
+  this.timeout(120000);
+
+  it('keeps the original refs if a linked worktree is created just before retirement prepares', () => {
+    const fixture = new FrozenGetFixture(false);
+    try {
+      const local = prepareSyncArchive(fixture);
+      fixture.commandTimeoutMs = 60_000;
+      const linked = path.join(fixture.root, 'new-linked');
+      const shim = path.join(fixture.bin, 'git');
+      writeArchiveTransactionShim(shim, {
+        beforePrepare: `if (input.includes('delete refs/heads/child\\0')) {
+  const result = child.spawnSync('/usr/bin/git', ['worktree', 'add', ${JSON.stringify(
+    linked
+  )}, 'child']);
+  if (result.status !== 0) process.exit(1);
+}`,
+      });
+
+      const result = fixture.run([...archiveArgs, '--yes']);
+      fs.removeSync(shim);
+      expect(result.status, result.output).to.equal(1);
+      expect(result.output, result.output).to.include(
+        'Linked worktrees changed'
+      );
+      fixture.assertTip('child', local);
+      fixture.assertTip('parent', fixture.oldParent);
+      expect(fixture.git(linked, 'rev-parse', 'HEAD')).to.equal(local);
+      expect(fixture.git(linked, 'status', '--porcelain')).to.equal('');
+    } finally {
+      fixture.cleanup();
+    }
+  });
+
+  it('lets Git refuse a new worktree checkout while the source deletion is prepared', () => {
+    const fixture = new FrozenGetFixture(false);
+    try {
+      const local = prepareSyncArchive(fixture);
+      fixture.commandTimeoutMs = 60_000;
+      const linked = path.join(fixture.root, 'new-linked');
+      const marker = path.join(fixture.root, 'native-branch-lock');
+      const shim = path.join(fixture.bin, 'git');
+      writeArchiveTransactionShim(shim, {
+        afterPrepare: `if (input.includes('delete refs/heads/child\\0')) {
+  const result = child.spawnSync('/usr/bin/git', ['worktree', 'add', ${JSON.stringify(
+    linked
+  )}, 'child'], {encoding: 'utf8'});
+  if (result.status === 0 || !result.stderr.includes('refs/heads/child.lock')) {
+    process.stderr.write(result.stderr);
+    process.exit(1);
+  }
+  fs.writeFileSync(${JSON.stringify(marker)}, result.stderr);
+}`,
+      });
+
+      const result = fixture.run([...archiveArgs, '--yes']);
+      fs.removeSync(shim);
+      expect(fs.readFileSync(marker, 'utf8')).to.include(
+        'refs/heads/child.lock'
+      );
+      expect(fs.existsSync(linked)).to.equal(false);
+      expect(result.status, result.output).to.equal(0);
+      const archived = result.output.match(
+        /archive\/reconciliation\/[^\s]+\/survivor/u
+      )?.[0];
+      fixture.assertTip(archived ?? '', local);
+    } finally {
+      fixture.cleanup();
+    }
+  });
+});
+
+describe('sync CLI archive late worktree registration', function () {
+  this.timeout(120000);
+
+  it('restores exact original refs when a worktree registers without checkout during commit', () => {
+    const fixture = new FrozenGetFixture(false);
+    try {
+      const local = prepareSyncArchive(fixture);
+      fixture.commandTimeoutMs = 60_000;
+      const linked = path.join(fixture.root, 'new-linked');
+      const shim = path.join(fixture.bin, 'git');
+      const originalRefs = ['child', 'parent'].map(
+        (branch) =>
+          [
+            branch,
+            fixture.git(
+              fixture.consumer,
+              'rev-parse',
+              'refs/branch-metadata/' + branch
+            ),
+          ] as const
+      );
+      writeArchiveTransactionShim(shim, {
+        beforeCommit: `if (input.includes('delete refs/heads/child\\0')) {
+  const result = child.spawnSync('/usr/bin/git', ['worktree', 'add', '--no-checkout', ${JSON.stringify(
+    linked
+  )}, 'child'], {encoding: 'utf8'});
+  if (result.status !== 0) {
+    process.stderr.write(result.stderr);
+    process.exit(1);
+  }
+}`,
+      });
+
+      const result = fixture.run([...archiveArgs, '--yes']);
+      fs.removeSync(shim);
+      expect(result.status, result.output).to.equal(1);
+      expect(result.output, result.output).to.include(
+        'Linked worktrees changed'
+      );
+      fixture.assertTip('child', local);
+      fixture.assertTip('parent', fixture.oldParent);
+      for (const [branch, oid] of originalRefs) {
+        expect(
+          fixture.git(
+            fixture.consumer,
+            'rev-parse',
+            'refs/branch-metadata/' + branch
+          )
+        ).to.equal(oid);
+      }
+      expect(fixture.git(linked, 'rev-parse', 'HEAD')).to.equal(local);
+      expect(fixture.ok('log', 'short').output).to.include(
+        'Pending reconciliation'
+      );
+    } finally {
+      fixture.cleanup();
+    }
+  });
+});
+
 describe('sync CLI interrupted archive retirement', function () {
   this.timeout(120000);
   let fixture: FrozenGetFixture;
@@ -151,20 +286,15 @@ describe('sync CLI interrupted archive retirement', function () {
     const marker = path.join(fixture.root, 'switch-refused');
     fixture.commandTimeoutMs = 60_000;
     const shim = path.join(fixture.bin, 'git');
-    writeGitShim(
-      shim,
-      `if (args.includes('update-ref') && args.includes('--stdin') && args.includes('--no-deref') && !args.includes('--git-dir')) {
-  const input = require('fs').readFileSync(0);
-  if (input.includes(Buffer.from('delete refs/heads/child\\0'))) {
-    const result = child.spawnSync('/usr/bin/git', ['-C', ${JSON.stringify(
-      worktree
-    )}, 'switch', 'child'], {encoding:'utf8'});
-    if (result.status === 0 || !result.stderr.includes('HEAD.lock')) process.exit(1);
-    require('fs').writeFileSync(${JSON.stringify(marker)}, 'observed');
-  }
-  process.exit(child.spawnSync('/usr/bin/git', args, {input, stdio:['pipe','inherit','inherit']}).status ?? 1);
-}`
-    );
+    writeArchiveTransactionShim(shim, {
+      afterPrepare: `if (input.includes('delete refs/heads/child\\0')) {
+  const result = child.spawnSync('/usr/bin/git', ['-C', ${JSON.stringify(
+    worktree
+  )}, 'switch', 'child'], {encoding:'utf8'});
+  if (result.status === 0 || !result.stderr.includes('HEAD.lock')) process.exit(1);
+  fs.writeFileSync(${JSON.stringify(marker)}, 'observed');
+}`,
+    });
     const result = fixture.ok(...archiveArgs, '--yes');
     fs.removeSync(shim);
     expect(fs.readFileSync(marker, 'utf8')).to.equal('observed');
@@ -186,23 +316,18 @@ describe('sync CLI interrupted archive retirement', function () {
     );
     const git = path.join(fixture.bin, 'git');
     const marker = path.join(fixture.root, 'partial-retirement');
-    writeGitShim(
-      git,
-      `if (args.includes('update-ref') && args.includes('--stdin') && args.includes('--no-deref') && !args.includes('--git-dir')) {
-  const input = require('fs').readFileSync(0);
-  if (input.includes(Buffer.from('delete refs/heads/child\\0'))) {
-    const retire = (ref, oid) => child.spawnSync('/usr/bin/git', ['update-ref', '-d', ref, oid]).status;
-    if (retire('refs/heads/child', ${JSON.stringify(local)}) !== 0 ||
-        retire('refs/branch-metadata/parent', ${JSON.stringify(
-          parentMetadata
-        )}) !== 0) process.exit(1);
-    require('fs').writeFileSync(${JSON.stringify(marker)}, 'observed');
-    process.kill(process.ppid, 'SIGKILL');
-    process.exit(1);
-  }
-  process.exit(child.spawnSync('/usr/bin/git', args, {input, stdio:['pipe','inherit','inherit']}).status ?? 1);
-}`
-    );
+    writeArchiveTransactionShim(git, {
+      beforePrepare: `if (input.includes('delete refs/heads/child\\0')) {
+  const retire = (ref, oid) => child.spawnSync('/usr/bin/git', ['update-ref', '-d', ref, oid]).status;
+  if (retire('refs/heads/child', ${JSON.stringify(local)}) !== 0 ||
+      retire('refs/branch-metadata/parent', ${JSON.stringify(
+        parentMetadata
+      )}) !== 0) process.exit(1);
+  fs.writeFileSync(${JSON.stringify(marker)}, 'observed');
+  process.kill(process.ppid, 'SIGKILL');
+  process.exit(1);
+}`,
+    });
     expect(fixture.run([...archiveArgs, '--yes']).status).to.equal(null);
     fs.removeSync(git);
     expect(fs.readFileSync(marker, 'utf8')).to.equal('observed');

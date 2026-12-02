@@ -11,10 +11,15 @@ import {
   ArchivePlan,
   archiveGit,
   archiveLocations,
+  archiveRefRevision,
+  assertArchiveParticipants,
   planSyncReconciliationArchive,
   verifyArchiveRef,
 } from './sync_reconciliation_archive_plan';
-import { withArchiveWorktreeHeads } from './sync_reconciliation_archive_worktrees';
+import {
+  commitPreparedArchiveRefs,
+  withArchiveWorktreeHeads,
+} from './sync_reconciliation_archive_worktrees';
 
 export async function archiveSyncReconciliation(options: {
   readonly branch: string;
@@ -58,7 +63,7 @@ export async function archiveSyncReconciliation(options: {
     );
     const receiptRef = `${locations.root}/record`;
     const receiptGuard = verifyArchiveRef(receiptRef, receipt);
-    await withArchiveWorktreeHeads((recheckWorktrees) => {
+    await withArchiveWorktreeHeads(async (recheckWorktrees) => {
       const current = recheckArchivePlan(plan);
       if (!readSyncReconciliationArchive(entry.branch)) {
         updateArchiveRefs([
@@ -80,35 +85,55 @@ export async function archiveSyncReconciliation(options: {
       const archiveGuards = prepared.archiveRefs.map(([ref, oid]) =>
         verifyArchiveRef(ref, oid)
       );
-      recheckWorktrees();
-      updateArchiveRefs([
-        prepared.stateGuard,
-        ...prepared.guards,
-        receiptGuard,
-        ...archiveGuards,
-        ...prepared.originals.map(([ref, revision]) =>
-          revision ? `delete ${ref}\0${revision}\0` : verifyArchiveRef(ref)
-        ),
-      ]);
+      await commitPreparedArchiveRefs(
+        [
+          prepared.stateGuard,
+          ...prepared.guards,
+          receiptGuard,
+          ...archiveGuards,
+          ...prepared.originals.map(([ref, revision]) =>
+            revision ? `delete ${ref}\0${revision}\0` : verifyArchiveRef(ref)
+          ),
+        ],
+        () => {
+          recheckWorktrees();
+          assertArchiveParticipants(
+            prepared.record.entry,
+            prepared.state.entries
+          );
+        }
+      );
 
-      const retired = readPendingPlan(entry.branch);
-      if (
-        retired.state.revision !== plan.state.revision ||
-        retired.locations.root !== locations.root ||
-        retired.originals.some(([, revision]) => revision)
-      )
-        throw new ExitFailedError(
-          'Archive retirement changed; retry with a fresh preview.'
+      try {
+        recheckWorktrees();
+        const retired = readPendingPlan(entry.branch);
+        if (
+          retired.state.revision !== plan.state.revision ||
+          retired.locations.root !== locations.root ||
+          retired.originals.some(([, revision]) => revision)
+        )
+          throw new ExitFailedError(
+            'Archive retirement changed; retry with a fresh preview.'
+          );
+        await commitPreparedArchiveRefs(
+          [
+            ...retired.guards,
+            ...verifyOriginals(retired),
+            receiptGuard,
+            ...archiveGuards,
+            ...retired.pinUpdates,
+            stateUpdate,
+          ],
+          recheckWorktrees
         );
-      recheckWorktrees();
-      updateArchiveRefs([
-        ...retired.guards,
-        ...verifyOriginals(retired),
-        receiptGuard,
-        ...archiveGuards,
-        ...retired.pinUpdates,
-        stateUpdate,
-      ]);
+      } catch (error) {
+        try {
+          recheckWorktrees();
+        } catch {
+          restoreArchiveOriginals(prepared, [receiptGuard, ...archiveGuards]);
+        }
+        throw error;
+      }
     });
   });
   printArchive(`Archived reconciliation for ${entry.branch}`, locations);
@@ -153,6 +178,24 @@ function updateArchiveRefs(updates: readonly string[]): void {
     ],
     { input: ['start\0', ...updates, 'prepare\0', 'commit\0'].join('') }
   );
+}
+
+function restoreArchiveOriginals(
+  plan: ArchivePlan,
+  evidence: readonly string[]
+): void {
+  const updates = plan.originals.map(([ref, revision]) => {
+    const current = archiveRefRevision(ref);
+    if (current && current !== revision) {
+      throw new ExitFailedError(
+        `Worktrees changed and ${ref} differs from the original; retained archive evidence must be inspected.`
+      );
+    }
+    return current || !revision
+      ? verifyArchiveRef(ref, revision)
+      : `create ${ref}\0${revision}\0`;
+  });
+  updateArchiveRefs([plan.stateGuard, ...evidence, ...updates]);
 }
 
 function printArchive(
