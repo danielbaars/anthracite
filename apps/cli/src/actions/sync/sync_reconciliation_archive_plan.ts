@@ -68,6 +68,25 @@ export function archiveLocations(record: SyncReconciliationArchive): {
   };
 }
 
+export function archiveEvidenceRefs(
+  record: SyncReconciliationArchive
+): readonly (readonly [string, string])[] {
+  const { entry, formerParentMetadata } = record;
+  const locations = archiveLocations(record);
+  return [
+    [`refs/heads/${locations.survivor}`, entry.head],
+    [`refs/heads/${locations.formerParent}`, entry.formerParentHead],
+    [`${locations.root}/survivor-metadata`, entry.metadata],
+    [`${locations.root}/former-parent-metadata`, formerParentMetadata],
+    ...[...getSyncReconciliationPins(entry)]
+      .filter(([ref]) => ref.includes('/commits/'))
+      .map(
+        ([, revision]) =>
+          [`${locations.root}/commits/${revision}`, revision] as const
+      ),
+  ];
+}
+
 export function archiveGit(
   args: readonly string[],
   options?: { readonly allowMissing?: boolean; readonly input?: string }
@@ -132,18 +151,7 @@ export function planSyncReconciliationArchive(branch: string): ArchivePlan {
       );
     }
   }
-  const archiveRefs: (readonly [string, string])[] = [
-    [`refs/heads/${locations.survivor}`, entry.head],
-    [`refs/heads/${locations.formerParent}`, entry.formerParentHead],
-    [`${locations.root}/survivor-metadata`, entry.metadata],
-    [`${locations.root}/former-parent-metadata`, formerParentMetadata],
-    ...pins
-      .filter(([ref]) => ref.includes('/commits/'))
-      .map(
-        ([, revision]) =>
-          [`${locations.root}/commits/${revision}`, revision] as const
-      ),
-  ];
+  const archiveRefs = archiveEvidenceRefs(record);
   const unusedArchiveTracking = [
     locations.survivor,
     locations.formerParent,

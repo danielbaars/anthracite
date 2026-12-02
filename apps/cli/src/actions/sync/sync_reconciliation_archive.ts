@@ -1,10 +1,15 @@
-import { getCacheLock } from '../../lib/engine/cache_lock';
 import { retireSyncReconciliation } from '../../lib/engine/sync_reconciliation';
 import { ExitFailedError, KilledError } from '../../lib/errors';
 import { resolveInteractionPolicy } from '../../lib/interaction_policy';
 import { gtPrompts } from '../../lib/utils/prompts_helpers';
+import { readCompletedSyncReconciliationArchive } from './sync_reconciliation_archive_complete';
+import {
+  releaseInterruptedArchiveLock,
+  withArchiveLock,
+} from './sync_reconciliation_archive_lock';
 import {
   archiveGit,
+  archiveLocations,
   planSyncReconciliationArchive,
 } from './sync_reconciliation_archive_plan';
 
@@ -15,6 +20,17 @@ export async function archiveSyncReconciliation(options: {
   readonly interactive?: boolean;
   readonly quiet?: boolean;
 }): Promise<void> {
+  const completed = readCompletedSyncReconciliationArchive(options.branch);
+  if (completed) {
+    if (options.yes && !options.dryRun) {
+      releaseInterruptedArchiveLock(completed.root);
+    }
+    printArchive(
+      `Already archived reconciliation for ${options.branch}`,
+      completed
+    );
+    return;
+  }
   const plan = planSyncReconciliationArchive(options.branch);
   const { entry } = plan.record;
   const { locations } = plan;
@@ -28,9 +44,7 @@ export async function archiveSyncReconciliation(options: {
   if (options.dryRun) return;
   if (!options.yes && !(await confirmArchive(options))) return;
 
-  const lock = getCacheLock();
-  lock.lock(Date.now());
-  try {
+  withArchiveLock(locations.root, () => {
     const current = planSyncReconciliationArchive(options.branch);
     if (
       current.state.revision !== plan.state.revision ||
@@ -53,11 +67,16 @@ export async function archiveSyncReconciliation(options: {
         ...current.guardedUpdates,
       ],
     });
-  } finally {
-    lock.release();
-  }
+  });
+  printArchive(`Archived reconciliation for ${entry.branch}`, locations);
+}
+
+function printArchive(
+  message: string,
+  locations: ReturnType<typeof archiveLocations>
+): void {
   process.stdout.write(
-    `Archived reconciliation for ${entry.branch}. Inspect the saved tips with:\n` +
+    `${message}. Inspect the saved tips with:\n` +
       `  git log ${locations.survivor}\n` +
       `  git log ${locations.formerParent}\n` +
       `  git cat-file -p ${locations.root}/record\n`
