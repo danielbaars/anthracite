@@ -33,7 +33,7 @@ export const reconciliationBranchName = z
         )
   );
 
-const recordSchema = z
+export const syncReconciliationEntrySchema = z
   .object({
     branch: reconciliationBranchName,
     head: oid,
@@ -50,9 +50,12 @@ const recordSchema = z
   })
   .strict();
 const stateSchema = z
-  .object({ version: z.literal(1), entries: z.array(recordSchema) })
+  .object({
+    version: z.literal(1),
+    entries: z.array(syncReconciliationEntrySchema),
+  })
   .strict();
-export type SyncReconciliation = z.infer<typeof recordSchema>;
+export type SyncReconciliation = z.infer<typeof syncReconciliationEntrySchema>;
 export type ReconciliationState = {
   readonly revision: string;
   readonly entries: readonly SyncReconciliation[];
@@ -62,7 +65,8 @@ export function readSyncReconciliation(): ReconciliationState {
   const revision = getSha(stateRef);
   if (!revision) return { revision, entries: [] };
   const raw = runGitCommand({
-    args: ['cat-file', 'blob', revision],
+    args: ['--no-replace-objects', 'cat-file', 'blob', revision],
+    options: { env: { ...process.env, GIT_NO_LAZY_FETCH: '1' } },
     onError: 'throw',
     resource: 'readSyncReconciliation',
   });
@@ -100,6 +104,12 @@ export function assertSyncReconciliationPins(entry: SyncReconciliation): void {
       throw new ExitFailedError(
         `A pinned sync reconciliation source for ${entry.branch} is missing or changed.`
       );
+}
+
+export function getSyncReconciliationPins(
+  entry: SyncReconciliation
+): ReadonlyMap<string, string> {
+  return reconciliationPins([entry]);
 }
 
 /** Publish the decision and its recoverable commit range in one ref transaction. */
@@ -309,6 +319,21 @@ export function finishSyncReconciliation(
     throw new ExitFailedError(
       'Saved sync reconciliation changed before completion.'
     );
+  retireSyncReconciliation(before, entry, {
+    updates: [
+      `verify refs/heads/${entry.branch}\0${result.head}\0`,
+      `verify refs/heads/${result.trunk}\0${result.onto}\0`,
+      `verify refs/branch-metadata/${entry.branch}\0${result.metadata}\0`,
+    ],
+  });
+}
+
+/** Attach archive or replay proof to the same guarded retirement transaction. */
+export function retireSyncReconciliation(
+  before: ReconciliationState,
+  entry: SyncReconciliation,
+  options: { readonly updates: readonly string[]; readonly archival?: true }
+): void {
   const remaining = before.entries.filter(
     ({ branch }) => branch !== entry.branch
   );
@@ -321,21 +346,27 @@ export function finishSyncReconciliation(
       })
     : '';
   const neededPins = reconciliationPins(remaining);
-  const retired = [...reconciliationPins([entry])]
-    .filter(([ref]) => !neededPins.has(ref))
-    .map(([ref, revision]) => `delete ${ref}\0${revision}\0`);
+  const pins = [...reconciliationPins([entry])].flatMap(([ref, revision]) => {
+    if (!neededPins.has(ref)) return [`delete ${ref}\0${revision}\0`];
+    return options.archival ? [`verify ${ref}\0${revision}\0`] : [];
+  });
   runGitCommand({
-    args: ['-c', 'core.hooksPath=/dev/null', 'update-ref', '--stdin', '-z'],
+    args: [
+      '-c',
+      'core.hooksPath=/dev/null',
+      'update-ref',
+      ...(options.archival ? ['--no-deref'] : []),
+      '--stdin',
+      '-z',
+    ],
     options: {
       input: [
         'start\0',
         metadata
           ? `update ${stateRef}\0${metadata}\0${before.revision}\0`
           : `delete ${stateRef}\0${before.revision}\0`,
-        `verify refs/heads/${entry.branch}\0${result.head}\0`,
-        `verify refs/heads/${result.trunk}\0${result.onto}\0`,
-        `verify refs/branch-metadata/${entry.branch}\0${result.metadata}\0`,
-        ...retired,
+        ...options.updates,
+        ...pins,
         'prepare\0',
         'commit\0',
       ].join(''),
