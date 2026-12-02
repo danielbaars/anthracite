@@ -8,6 +8,7 @@ import { getPRDraftStatus } from './pr_draft';
 import { getPRTitle } from './pr_title';
 import { getReviewers } from './reviewers';
 import { TPRSubmissionInfo } from './submit_prs';
+import { SubmitPushPlan } from './push_plan';
 import { PreconditionsFailedError } from '../../lib/errors';
 import {
   getGithubAuthorizationStatus,
@@ -52,10 +53,13 @@ export async function getPRInfoForBranches(
     rolesBranch?: string;
     select: boolean;
     always: boolean;
+    pushPlans: ReadonlyMap<string, SubmitPushPlan>;
   },
   context: TContext
 ): Promise<TPRSubmissionInfo> {
   const submissionInfo: TPRSubmissionInfo = [];
+  const pushes: string[] = [];
+  const alreadyPublished: string[] = [];
   for await (const branchName of args.branchNames) {
     const title = args.metadataTarget === branchName ? args.title : undefined;
     const body = getExplicitBody(
@@ -83,13 +87,14 @@ export async function getPRInfoForBranches(
       args.rolesBranch !== undefined && args.rolesBranch !== branchName
         ? undefined
         : args.assignees;
+    const pushPlan = args.pushPlans.get(branchName);
     const action = await getPRAction(
       {
         branchName,
         updateOnly: args.updateOnly,
         draft: args.draft,
         publish: args.publish,
-        dryRun: args.dryRun,
+        needsPush: !args.always && pushPlan?.kind === 'push',
         select: args.select,
         editPRFieldsInline,
         title,
@@ -100,9 +105,11 @@ export async function getPRInfoForBranches(
       },
       context
     );
-    if (!action) {
-      continue;
-    }
+    if (!action) continue;
+
+    if (pushPlan?.kind === 'published') alreadyPublished.push(branchName);
+    else pushes.push(branchName);
+    if (args.dryRun) continue;
 
     context.engine.assertBranchEditable(branchName);
     const parentBranchName = context.engine.getParentPrecondition(
@@ -160,6 +167,11 @@ export async function getPRInfoForBranches(
       ...(body !== undefined ? { body } : {}),
     });
   }
+  if (pushes.length) context.splog.info(`Push: ${pushes.join(', ')}`);
+  if (alreadyPublished.length)
+    context.splog.info(
+      `PR only (already published): ${alreadyPublished.join(', ')}`
+    );
   context.splog.newline();
   return submissionInfo;
 }
@@ -172,7 +184,7 @@ async function getPRAction(
     updateOnly: boolean;
     draft: boolean;
     publish: boolean;
-    dryRun: boolean;
+    needsPush: boolean;
     always: boolean;
     reviewers: string | undefined;
     assignees?: readonly string[];
@@ -197,7 +209,8 @@ async function getPRAction(
         : 'CREATE'
       : parentBranchName !== prInfo?.base
       ? 'RESTACK'
-      : !context.engine.branchMatchesRemote(args.branchName) ||
+      : args.needsPush ||
+        !context.engine.branchMatchesRemote(args.branchName) ||
         args.editPRFieldsInline ||
         (args.title !== undefined && args.title !== prInfo?.title) ||
         (args.body !== undefined && args.body !== prInfo?.body)
@@ -244,8 +257,7 @@ async function getPRAction(
     }
   }
 
-  const shouldSkipUpdate =
-    args.dryRun || (args.always === false && status === 'NOOP');
+  const shouldSkipUpdate = !args.always && status === 'NOOP';
 
   return shouldSkipUpdate
     ? undefined

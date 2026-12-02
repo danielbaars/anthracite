@@ -94,7 +94,10 @@ export type TEngine = {
   getCommitDate: (branchName: string) => Promise<Date>;
   getCommitAuthor: (branchName: string) => Promise<string>;
 
-  getPrInfo: (branchName: string) => TBranchPRInfo | undefined;
+  getPrInfo: (
+    branchName: string,
+    opts?: { readonly persisted?: boolean }
+  ) => TBranchPRInfo | undefined;
   upsertPrInfo: (
     branchName: string,
     prInfo: Partial<TBranchPRInfo>
@@ -308,6 +311,7 @@ export function composeEngine({
   restackCommitterDateIsAuthorDate,
   preserveMetadata = false,
   inspection: isInspection = false,
+  previewPrInfo = false,
 }: {
   git: TGit;
   trunkName?: string;
@@ -319,11 +323,15 @@ export function composeEngine({
   restackCommitterDateIsAuthorDate?: boolean;
   preserveMetadata?: boolean;
   readonly inspection?: boolean;
+  readonly previewPrInfo?: boolean;
 }): TEngine {
   const cacheLoader = composeCacheLoader(splog, preserveMetadata, isInspection);
   void cacheLoader;
   const originallyLoadedBranches = cacheLoader.loadCachedBranches(trunkName);
   const originalBranchState = JSON.stringify(originallyLoadedBranches);
+  const previewedPrInfo = previewPrInfo
+    ? new Map<string, TBranchPRInfo>()
+    : undefined;
   let canPersistCache = !preserveMetadata;
   const cache = {
     currentBranch: currentBranchOverride ?? git.getCurrentBranchName(),
@@ -849,13 +857,22 @@ export function composeEngine({
     },
     getCommitDate: git.getCommitDate,
     getCommitAuthor: git.getCommitAuthor,
-    getPrInfo: (branchName: string) => {
+    getPrInfo: (branchName: string, opts) => {
+      if (!opts?.persisted && previewedPrInfo?.has(branchName))
+        return previewedPrInfo.get(branchName);
       const meta = cache.branches[branchName];
       return meta?.validationResult === 'TRUNK' ? undefined : meta?.prInfo;
     },
     upsertPrInfo: (branchName: string, prInfo: Partial<TBranchPRInfo>) => {
       const meta = cache.branches[branchName];
       if (meta?.validationResult !== 'VALID') {
+        return;
+      }
+      if (previewedPrInfo) {
+        previewedPrInfo.set(branchName, {
+          ...(previewedPrInfo.get(branchName) ?? meta.prInfo),
+          ...prInfo,
+        });
         return;
       }
       return updateMeta(branchName, {
@@ -867,6 +884,10 @@ export function composeEngine({
     clearPrInfo: (branchName: string) => {
       const meta = cache.branches[branchName];
       if (meta?.validationResult !== 'VALID') {
+        return;
+      }
+      if (previewedPrInfo) {
+        previewedPrInfo.set(branchName, {});
         return;
       }
       updateMeta(branchName, {

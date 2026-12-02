@@ -128,12 +128,16 @@ export async function graphiteWithoutRepo(
   });
 }
 
+// Keep startup protections and context selection in one lifecycle.
+// eslint-disable-next-line max-lines-per-function
 async function graphiteInternal(
   args: yargs.Arguments & TGlobalArguments,
   canonicalName: string,
   handler: TGraphiteCommandHandler
 ): Promise<void> {
   const isZeroDepthLog = isZeroDepthLogCommand(canonicalName, args);
+  const isSubmitPreview =
+    canonicalName === 'submit' && args['dry-run'] === true;
   if (await inspectPendingSyncLog(args, canonicalName, handler)) return;
   const handlerMaybeWithCacheLock = handler.repo
     ? {
@@ -197,7 +201,7 @@ async function graphiteInternal(
     const contextLite = initContextLite({
       ...args,
       userEmail: git.getUserEmail(),
-      inspection: isZeroDepthLog,
+      inspection: isZeroDepthLog || isSubmitPreview,
     });
     await tracer.span(
       {
@@ -228,7 +232,9 @@ async function graphiteInternal(
             .graphiteInitialized();
         const context = initContext(contextLite, git, {
           ...args,
-          inspection: isZeroDepthLog || owned || landingContinuation,
+          inspection:
+            isZeroDepthLog || isSubmitPreview || owned || landingContinuation,
+          previewPrInfo: isSubmitPreview,
           preserveMetadata:
             preserveStructuralMetadata ||
             (canonicalName === 'reorder' && args.stack === true),

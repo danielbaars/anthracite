@@ -14,7 +14,7 @@ export class SubmitCliFixture {
   readonly log = path.join(this.root, 'gh.jsonl');
   readonly env: NodeJS.ProcessEnv;
 
-  constructor() {
+  constructor(private readonly commandTimeout = 20000) {
     fs.mkdirSync(this.repo);
     const bin = path.join(this.root, 'bin');
     const home = path.join(this.root, 'home');
@@ -91,7 +91,7 @@ export class SubmitCliFixture {
       cwd: this.repo,
       env: this.env,
       encoding: 'utf8',
-      timeout: 20000,
+      timeout: this.commandTimeout,
     });
     if (result.error) throw result.error;
     if (result.signal)

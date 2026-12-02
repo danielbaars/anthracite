@@ -9,6 +9,7 @@ import { SCOPE, TScopeSpec } from '../../lib/engine/scope_spec';
 import { ExitFailedError, KilledError } from '../../lib/errors';
 import { CommandFailedError, CommandKilledError } from '../../lib/git/runner';
 import { getPRInfoForBranches } from './prepare_branches';
+import { assertPublishedSubmitHead, planSubmitPushes } from './push_plan';
 import { validateBranchesToSubmit } from './validate_branches';
 import {
   assertOpenSubmitTarget,
@@ -185,6 +186,14 @@ export async function submitAction(
       '✏️  Preparing to submit PRs for the following branches...'
     )
   );
+  const remote = context.repoConfig.getRemote();
+  const pushPlans = planSubmitPushes(
+    remote,
+    new Map(
+      branchNames.map((name) => [name, context.engine.getRevision(name)])
+    ),
+    args.always
+  );
   const submissionInfos = await getPRInfoForBranches(
     {
       branchNames: branchNames,
@@ -202,6 +211,7 @@ export async function submitAction(
       dryRun: args.dryRun,
       select: args.select,
       always: args.always,
+      pushPlans,
     },
     context
   );
@@ -245,7 +255,7 @@ export async function submitAction(
 
   if (submissionInfos.length) {
     context.splog.info(
-      chalk.blueBright('📨 Pushing to remote and creating/updating PRs...')
+      chalk.blueBright('📨 Submitting planned pushes and PR changes...')
     );
   }
 
@@ -254,9 +264,19 @@ export async function submitAction(
     const notAttempted = `Not attempted: ${
       remaining.length ? `submission of ${remaining.join(', ')}; ` : ''
     }dependency footer updates.`;
+    const pushPlan = pushPlans.get(submissionInfo.head);
+    const assertPublished =
+      pushPlan?.kind === 'published'
+        ? () => assertPublishedSubmitHead(remote, submissionInfo.head, pushPlan)
+        : undefined;
     try {
       assertSubmitInputs(submissionInfo, context, plannedMetadata);
-      context.engine.pushBranch(submissionInfo.head, args.forcePush);
+      if (assertPublished) {
+        assertPublished();
+        assertSubmitInputs(submissionInfo, context, plannedMetadata);
+      } else {
+        context.engine.pushBranch(submissionInfo.head, args.forcePush);
+      }
     } catch (err) {
       if (err instanceof CommandKilledError) throw err;
       if (
@@ -284,12 +304,17 @@ export async function submitAction(
     }
 
     try {
-      await submitPullRequest([submissionInfo], context, plannedMetadata);
+      await submitPullRequest(
+        { submissionInfo: [submissionInfo], plannedMetadata, assertPublished },
+        context
+      );
     } catch (error) {
       throw new ExitFailedError(
         `${error instanceof Error ? error.message : String(error)}\nCode for ${
           submissionInfo.head
-        } was already pushed; earlier confirmed PR changes remain applied.\n${
+        } ${
+          assertPublished ? 'was already published' : 'was already pushed'
+        }; earlier confirmed PR changes remain applied.\n${
           metadataTarget === submissionInfo.head
             ? `Explicit PR metadata for ${metadataTarget} is unconfirmed; rerun with the same approved input after resolving the failure.\n`
             : ''
@@ -321,6 +346,10 @@ export async function submitAction(
     try {
       context.engine.assertBranchEditable(update.branch);
       await assertOpenSubmitTarget(update.branch, update.number, context);
+      const pushPlan = pushPlans.get(update.branch);
+      if (pushPlan?.kind === 'published')
+        assertPublishedSubmitHead(remote, update.branch, pushPlan);
+      context.engine.assertBranchEditable(update.branch);
       execFileSync('gh', [
         'pr',
         'edit',

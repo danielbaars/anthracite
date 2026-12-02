@@ -71,7 +71,10 @@ function readReviewState(target: ReviewTarget): ReviewState {
 export function requestReviewers(
   target: ReviewTarget,
   reviewers: readonly string[],
-  assertInputs: () => void
+  {
+    assertInputs,
+    assertBeforeWrite,
+  }: { assertInputs: () => void; assertBeforeWrite: () => void }
 ): void {
   if (!reviewers.length) return;
   const before = readReviewState(target);
@@ -84,7 +87,7 @@ export function requestReviewers(
   );
   if (!additions.length) return;
   assertBranchEditable(target.head);
-  assertInputs();
+  assertBeforeWrite();
   let failure: unknown;
   try {
     execFileSync(

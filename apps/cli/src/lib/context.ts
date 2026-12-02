@@ -91,6 +91,7 @@ export function initContext(
     readonly inspection?: boolean;
     readonly metadataOnly?: boolean;
     readonly physicalCheckout?: boolean;
+    readonly previewPrInfo?: boolean;
   }
 ): TContext {
   const preserving = opts?.inspection || opts?.metadataOnly;
@@ -146,6 +147,7 @@ export function initContext(
     remote: repoConfig.getRemote(),
     preserveMetadata: opts?.preserveMetadata || preserving,
     inspection: preserving,
+    previewPrInfo: opts?.previewPrInfo,
     restackCommitterDateIsAuthorDate:
       contextLite.userConfig.data.restackCommitterDateIsAuthorDate,
   });
