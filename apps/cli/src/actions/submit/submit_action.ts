@@ -254,10 +254,28 @@ export async function submitAction(
   await assertSubmitTargets(submissionInfos, context, plannedMetadata);
 
   if (submissionInfos.length) {
+    const hasPushes = submissionInfos.some(
+      ({ head }) => pushPlans.get(head)?.kind !== 'published'
+    );
     context.splog.info(
-      chalk.blueBright('📨 Submitting planned pushes and PR changes...')
+      chalk.blueBright(
+        hasPushes
+          ? '📨 Pushing to remote and creating/updating PRs...'
+          : '📨 Applying PR changes...'
+      )
     );
   }
+
+  const completedPushes: string[] = [];
+  const alreadyPublished: string[] = [];
+  const pushProgress = (): string[] => [
+    ...(completedPushes.length
+      ? [`Completed Git pushes: ${completedPushes.join(', ')}`]
+      : []),
+    ...(alreadyPublished.length
+      ? [`Already published (push skipped): ${alreadyPublished.join(', ')}`]
+      : []),
+  ];
 
   for (const [index, submissionInfo] of submissionInfos.entries()) {
     const remaining = submissionInfos.slice(index + 1).map((info) => info.head);
@@ -279,27 +297,25 @@ export async function submitAction(
       }
     } catch (err) {
       if (err instanceof CommandKilledError) throw err;
-      if (
-        err instanceof CommandFailedError &&
-        err.message.includes('stale info')
-      ) {
-        throw new ExitFailedError(
-          [
-            `Force-with-lease push of ${chalk.yellow(
-              submissionInfo.head
-            )} failed due to external changes to the remote branch.`,
-            'If you are collaborating on this stack, try `an get` to pull in changes.',
-            'Alternatively, use the `--force` option of this command to bypass the stale info warning.',
-            notAttempted,
-          ].join('\n')
-        );
-      }
+      const failure =
+        err instanceof CommandFailedError && err.message.includes('stale info')
+          ? [
+              `Force-with-lease push of ${chalk.yellow(
+                submissionInfo.head
+              )} failed due to external changes to the remote branch.`,
+              'If you are collaborating on this stack, try `an get` to pull in changes.',
+              'Alternatively, use the `--force` option of this command to bypass the stale info warning.',
+            ]
+          : [err instanceof Error ? err.message : String(err)];
       throw new ExitFailedError(
-        `${err instanceof Error ? err.message : String(err)}\n${
-          index ? 'Earlier confirmed submissions remain applied.\n' : ''
-        }Not attempted: PR and role changes for ${
-          submissionInfo.head
-        }. ${notAttempted}`
+        [
+          ...failure,
+          `Submission stopped at ${submissionInfo.head}.`,
+          ...pushProgress(),
+          ...(index ? ['Earlier confirmed submissions remain applied.'] : []),
+          `Not attempted: PR and role changes for ${submissionInfo.head}.`,
+          notAttempted,
+        ].join('\n')
       );
     }
 
@@ -309,18 +325,30 @@ export async function submitAction(
         context
       );
     } catch (error) {
+      const { head } = submissionInfo;
+      const publication = assertPublished
+        ? `Push skipped for already published head ${head}.`
+        : args.always || pushPlan?.kind === 'unknown'
+        ? `Git push completed for ${head}.`
+        : `Code for ${head} was already pushed.`;
       throw new ExitFailedError(
-        `${error instanceof Error ? error.message : String(error)}\nCode for ${
-          submissionInfo.head
-        } ${
-          assertPublished ? 'was already published' : 'was already pushed'
-        }; earlier confirmed PR changes remain applied.\n${
-          metadataTarget === submissionInfo.head
-            ? `Explicit PR metadata for ${metadataTarget} is unconfirmed; rerun with the same approved input after resolving the failure.\n`
-            : ''
-        }${notAttempted}`
+        [
+          error instanceof Error ? error.message : String(error),
+          publication,
+          ...pushProgress(),
+          'Earlier confirmed PR changes remain applied.',
+          ...(metadataTarget === head
+            ? [
+                `Explicit PR metadata for ${head} is unconfirmed; rerun with the same approved input after resolving the failure.`,
+              ]
+            : []),
+          notAttempted,
+        ].join('\n')
       );
     }
+    (assertPublished ? alreadyPublished : completedPushes).push(
+      submissionInfo.head
+    );
   }
 
   context.splog.info(
@@ -337,9 +365,11 @@ export async function submitAction(
     );
   } catch (error) {
     throw new ExitFailedError(
-      `${
-        error instanceof Error ? error.message : String(error)
-      }\nAny confirmed PR submissions remain applied. Dependency footer updates not attempted; rerun submit with the same selection after resolving the lookup failure.`
+      [
+        error instanceof Error ? error.message : String(error),
+        ...pushProgress(),
+        'Any confirmed PR submissions remain applied. Dependency footer updates not attempted; rerun submit with the same selection after resolving the lookup failure.',
+      ].join('\n')
     );
   }
   for (const [index, update] of footerUpdates.entries()) {
@@ -366,6 +396,7 @@ export async function submitAction(
       throw new ExitFailedError(
         [
           `Dependency footer update failed for ${update.branch} (#${update.number}).`,
+          ...pushProgress(),
           'Earlier confirmed PR and footer updates remain applied.',
           `Unconfirmed or stale dependency footers: ${pending.join(', ')}.`,
           'Rerun submit with the same selection to repair these footers; no new commit is required.',

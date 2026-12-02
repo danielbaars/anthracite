@@ -167,7 +167,10 @@ export async function getPRInfoForBranches(
       ...(body !== undefined ? { body } : {}),
     });
   }
-  if (pushes.length) context.splog.info(`Push: ${pushes.join(', ')}`);
+  if (pushes.length)
+    context.splog.info(
+      `Push${args.always ? ' (--always)' : ''}: ${pushes.join(', ')}`
+    );
   if (alreadyPublished.length)
     context.splog.info(
       `PR only (already published): ${alreadyPublished.join(', ')}`
