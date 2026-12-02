@@ -112,7 +112,8 @@ export function planSyncReconciliationArchive(branch: string): ArchivePlan {
     throw new ExitFailedError(`Invalid archive participants for ${branch}.`);
   }
   assertArchiveParticipants(entry, state.entries);
-  const { formerParentMetadata, retiredRefs } = verifyParticipants(entry);
+  const { formerParentMetadata, originalHeads, originalRefs } =
+    verifyParticipants(entry);
   const record: SyncReconciliationArchive = {
     version: 1,
     entry,
@@ -153,12 +154,17 @@ export function planSyncReconciliationArchive(branch: string): ArchivePlan {
   const occupied = conflicts.find((ref) => archiveRefRevision(ref));
   if (occupied)
     throw new ExitFailedError(`Archive reference already exists: ${occupied}.`);
-  const retirementLines = [
-    `  Retire refs/heads/${entry.branch} -> ${locations.survivor}`,
-    `  Retire refs/heads/${entry.formerParent} -> ${locations.formerParent}`,
-  ];
+  const retirementLines = originalHeads.map(([ref, revision], index) => {
+    const destination =
+      index === 0 ? locations.survivor : locations.formerParent;
+    return `  ${
+      revision ? 'Retire' : 'Already missing:'
+    } ${ref} -> ${destination}`;
+  });
   const guardedUpdates = [
-    ...retiredRefs.map(([ref, revision]) => `delete ${ref}\0${revision}\0`),
+    ...originalRefs.map(([ref, revision]) =>
+      revision ? `delete ${ref}\0${revision}\0` : `verify ${ref}\0\0`
+    ),
     ...unusedArchiveTracking.map((ref) => `verify ${ref}\0\0`),
   ];
   return {
@@ -173,22 +179,26 @@ export function planSyncReconciliationArchive(branch: string): ArchivePlan {
 
 function verifyParticipants(entry: SyncReconciliation): {
   readonly formerParentMetadata: string;
-  readonly retiredRefs: readonly (readonly [string, string])[];
+  readonly originalHeads: readonly (readonly [string, string])[];
+  readonly originalRefs: readonly (readonly [string, string])[];
 } {
-  const participants = [
+  const originalHeads = [
     { name: entry.branch, head: entry.head },
     { name: entry.formerParent, head: entry.formerParentHead },
-  ];
-  for (const { name, head } of participants) {
-    if (archiveRefRevision(`refs/heads/${name}`) !== head) {
+  ].map(({ name, head }) => {
+    const ref = `refs/heads/${name}`;
+    const revision = archiveRefRevision(ref);
+    if (revision && revision !== head) {
       throw new ExitFailedError(
         `Original branch ${name} is missing or changed; reconciliation retained.`
       );
     }
-  }
-  const survivorMetadata = archiveRefRevision(
-    `refs/branch-metadata/${entry.branch}`
-  );
+    return [ref, revision] as const;
+  });
+  const survivorMetadataRef = `refs/branch-metadata/${entry.branch}`;
+  const activeSurvivorMetadata = archiveRefRevision(survivorMetadataRef);
+  const survivorMetadata =
+    activeSurvivorMetadata || (originalHeads[0][1] ? '' : entry.metadata);
   const parentMetadata = archiveRefRevision(
     `refs/branch-metadata/${entry.formerParent}`
   );
@@ -217,12 +227,10 @@ function verifyParticipants(entry: SyncReconciliation): {
   }
   return {
     formerParentMetadata: parentMetadata,
-    retiredRefs: [
-      ...participants.map(({ name, head }): [string, string] => [
-        `refs/heads/${name}`,
-        head,
-      ]),
-      [`refs/branch-metadata/${entry.branch}`, survivorMetadata],
+    originalHeads,
+    originalRefs: [
+      ...originalHeads,
+      [survivorMetadataRef, activeSurvivorMetadata],
       [`refs/branch-metadata/${entry.formerParent}`, parentMetadata],
     ],
   };
